@@ -20,8 +20,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	codeClient "github.com/snyk/code-client-go"
+	"github.com/snyk/code-client-go/bundle"
+	"github.com/snyk/code-client-go/pkg/code/sast_contract"
+	codeClientSarif "github.com/snyk/code-client-go/sarif"
+	"github.com/snyk/code-client-go/scan"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/local_workflows/ignore_workflow"
+	gafUtils "github.com/snyk/go-application-framework/pkg/utils"
 	"github.com/snyk/go-application-framework/pkg/workflow"
 
 	"github.com/snyk/snyk-ls/application/config"
@@ -37,6 +43,7 @@ import (
 	"github.com/snyk/snyk-ls/infrastructure/code"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/infrastructure/snyk_api"
+	ctx2 "github.com/snyk/snyk-ls/internal/context"
 	"github.com/snyk/snyk-ls/internal/folderconfig"
 	"github.com/snyk/snyk-ls/internal/observability/error_reporting"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
@@ -95,6 +102,10 @@ type bddSteps struct {
 
 	issueDetailsHtml string
 	issueDetailsErr  error
+
+	excludeFolderPath          types.FilePath
+	dotSnykFileExcludesEnabled bool
+	capturedCodeScanRelFileSet map[string]bool
 }
 
 func newBDDSteps(t *testing.T) *bddSteps {
@@ -272,6 +283,27 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	})
 	sc.Then(`^the fix does not run$`, func() error {
 		return s.runOnScenarioGoroutine(s.theFixDoesNotRun)
+	})
+	sc.Given(`^a workspace folder with \.snyk, \.dcignore, and \.gitignore exclusion rules$`, func() error {
+		return s.runOnScenarioGoroutine(s.aWorkspaceFolderWithExclusionRules)
+	})
+	sc.Given(`^the organization disables local file exclusions for the folder$`, func() error {
+		return s.runOnScenarioGoroutine(func() error { return s.setOrgLocalFileExcludes(false) })
+	})
+	sc.Given(`^the organization enables local file exclusions for the folder$`, func() error {
+		return s.runOnScenarioGoroutine(func() error { return s.setOrgLocalFileExcludes(true) })
+	})
+	sc.When(`^a Snyk Code scan runs on the folder$`, func() error {
+		return s.runOnScenarioGoroutine(s.aSnykCodeScanRunsOnTheFolder)
+	})
+	sc.Then(`^the scan includes files matched by \.snyk and \.dcignore$`, func() error {
+		return s.runOnScenarioGoroutine(s.theScanIncludesDotSnykAndDcignoreFiles)
+	})
+	sc.Then(`^the scan still excludes files matched by \.gitignore$`, func() error {
+		return s.runOnScenarioGoroutine(s.theScanExcludesGitignoreFiles)
+	})
+	sc.Then(`^the scan excludes files matched by \.snyk, \.dcignore, and \.gitignore$`, func() error {
+		return s.runOnScenarioGoroutine(s.theScanExcludesAllRuleMatchedFiles)
 	})
 }
 
@@ -1869,4 +1901,142 @@ func Test_BDDSteps_RunOnScenarioGoroutine_ReturnsStepResult(t *testing.T) {
 
 	err = s.runOnScenarioGoroutine(func() error { return nil })
 	assert.NoError(t, err)
+}
+
+type bddCapturingCodeScannerClient struct {
+	folderPath types.FilePath
+	relFiles   map[string]bool
+}
+
+func (c *bddCapturingCodeScannerClient) UploadAndAnalyze(
+	_ context.Context,
+	_ string,
+	_ scan.Target,
+	files <-chan string,
+	_ map[string]bool,
+) (*codeClientSarif.SarifResponse, string, error) {
+	c.relFiles = make(map[string]bool)
+	for f := range files {
+		rel, err := filepath.Rel(string(c.folderPath), f)
+		if err != nil {
+			rel = f
+		}
+		c.relFiles[filepath.ToSlash(rel)] = true
+	}
+	return &codeClientSarif.SarifResponse{}, "", nil
+}
+
+func (c *bddCapturingCodeScannerClient) Upload(context.Context, string, scan.Target, <-chan string, map[string]bool) (bundle.Bundle, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (c *bddCapturingCodeScannerClient) UploadAndAnalyzeLegacy(
+	ctx context.Context,
+	requestID string,
+	target scan.Target,
+	_ string,
+	files <-chan string,
+	changedFiles map[string]bool,
+	statusChannel chan<- scan.LegacyScanStatus,
+) (*codeClientSarif.SarifResponse, string, error) {
+	defer close(statusChannel)
+	return c.UploadAndAnalyze(ctx, requestID, target, files, changedFiles)
+}
+
+func (s *bddSteps) aWorkspaceFolderWithExclusionRules() error {
+	dir := s.scenarioT.TempDir()
+	files := map[string]string{
+		"main.go":               "package main\nfunc main() {}\n",
+		"snyk_excluded.go":      "package main\nfunc snykExcluded() {}\n",
+		"dcignore_excluded.go":  "package main\nfunc dcignoreExcluded() {}\n",
+		"gitignore_excluded.go": "package main\nfunc gitignoreExcluded() {}\n",
+		".snyk":                 "version: v1.25.0\nexclude:\n  code:\n    - snyk_excluded.go\n",
+		".dcignore":             "dcignore_excluded.go\n",
+		".gitignore":            "gitignore_excluded.go\n",
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			return fmt.Errorf("failed to write %s: %w", name, err)
+		}
+	}
+	s.excludeFolderPath = types.FilePath(dir)
+	return nil
+}
+
+func (s *bddSteps) setOrgLocalFileExcludes(enabled bool) error {
+	s.dotSnykFileExcludesEnabled = enabled
+	return nil
+}
+
+func (s *bddSteps) aSnykCodeScanRunsOnTheFolder() error {
+	enabled := s.dotSnykFileExcludesEnabled
+	sastSettings := &sast_contract.SastResponse{
+		SastEnabled:                true,
+		DotSnykFileExcludesEnabled: &enabled,
+	}
+
+	conf := s.engine.GetConfiguration()
+	types.SetSastSettings(conf, s.excludeFolderPath, sastSettings)
+
+	ffService := featureflag.NewFakeService()
+	ffService.Conf = conf
+	ffService.SastSettings = sastSettings
+	ffService.Flags[gafUtils.FF_GITIGNORE_RESPECT_TRACKED_FILES] = true
+
+	folderConfig := config.GetFolderConfigFromEngine(s.engine, s.deps.ConfigResolver, s.excludeFolderPath, s.engine.GetLogger())
+	ffService.PopulateFolderConfig(folderConfig)
+
+	capturingClient := &bddCapturingCodeScannerClient{folderPath: s.excludeFolderPath}
+	codeErrorReporter := code.NewCodeErrorReporter(error_reporting.NewTestErrorReporter(s.engine))
+	codeScanner := code.New(
+		s.engine,
+		performance.NewInstrumentor(),
+		&snyk_api.FakeApiClient{CodeEnabled: true},
+		codeErrorReporter,
+		nil,
+		ffService,
+		s.deps.Notifier,
+		code.NewCodeInstrumentor(),
+		codeErrorReporter,
+		func(_ *code.Scanner, _ *types.FolderConfig) (codeClient.CodeScanner, error) {
+			return capturingClient, nil
+		},
+		s.deps.ConfigResolver,
+		testutil.NewDrainedProgressTracker(),
+	)
+
+	scanCtx := ctx2.NewContextWithFolderConfig(s.scenarioT.Context(), folderConfig)
+	if _, err := codeScanner.Scan(scanCtx, ""); err != nil {
+		return fmt.Errorf("Snyk Code scan failed: %w", err)
+	}
+	s.capturedCodeScanRelFileSet = capturingClient.relFiles
+	return nil
+}
+
+func (s *bddSteps) theScanIncludesDotSnykAndDcignoreFiles() error {
+	for _, want := range []string{"main.go", "snyk_excluded.go", "dcignore_excluded.go"} {
+		if !s.capturedCodeScanRelFileSet[want] {
+			return fmt.Errorf("expected %s to be included in scanned files, got %v", want, s.capturedCodeScanRelFileSet)
+		}
+	}
+	return nil
+}
+
+func (s *bddSteps) theScanExcludesGitignoreFiles() error {
+	if s.capturedCodeScanRelFileSet["gitignore_excluded.go"] {
+		return fmt.Errorf("expected gitignore_excluded.go to be excluded from scanned files, got %v", s.capturedCodeScanRelFileSet)
+	}
+	return nil
+}
+
+func (s *bddSteps) theScanExcludesAllRuleMatchedFiles() error {
+	if !s.capturedCodeScanRelFileSet["main.go"] {
+		return fmt.Errorf("expected main.go to be included in scanned files, got %v", s.capturedCodeScanRelFileSet)
+	}
+	for _, excluded := range []string{"snyk_excluded.go", "dcignore_excluded.go", "gitignore_excluded.go"} {
+		if s.capturedCodeScanRelFileSet[excluded] {
+			return fmt.Errorf("expected %s to be excluded from scanned files, got %v", excluded, s.capturedCodeScanRelFileSet)
+		}
+	}
+	return nil
 }
