@@ -1,15 +1,22 @@
 package server
 
 import (
+	"compress/gzip"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,11 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	codeClient "github.com/snyk/code-client-go"
-	"github.com/snyk/code-client-go/bundle"
-	"github.com/snyk/code-client-go/pkg/code/sast_contract"
-	codeClientSarif "github.com/snyk/code-client-go/sarif"
-	"github.com/snyk/code-client-go/scan"
+	codeClientPkg "github.com/snyk/code-client-go/pkg/code"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/local_workflows/ignore_workflow"
 	gafUtils "github.com/snyk/go-application-framework/pkg/utils"
@@ -1903,44 +1906,137 @@ func Test_BDDSteps_RunOnScenarioGoroutine_ReturnsStepResult(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-type bddCapturingCodeScannerClient struct {
-	folderPath types.FilePath
-	relFiles   map[string]bool
+type bddCodeApiServer struct {
+	server                     *httptest.Server
+	dotSnykFileExcludesEnabled bool
+
+	mu                 sync.Mutex
+	sastSettingsCalled bool
+	filtersCalled      bool
+	bundleCalled       bool
+	analysisCalled     bool
+	serverErr          error
+	uploadedFiles      map[string]bool
 }
 
-func (c *bddCapturingCodeScannerClient) UploadAndAnalyze(
-	_ context.Context,
-	_ string,
-	_ scan.Target,
-	files <-chan string,
-	_ map[string]bool,
-) (*codeClientSarif.SarifResponse, string, error) {
-	c.relFiles = make(map[string]bool)
-	for f := range files {
-		rel, err := filepath.Rel(string(c.folderPath), f)
-		if err != nil {
-			rel = f
-		}
-		c.relFiles[filepath.ToSlash(rel)] = true
+func newBDDCodeApiServer(t *testing.T, dotSnykFileExcludesEnabled bool) *bddCodeApiServer {
+	t.Helper()
+	srv := &bddCodeApiServer{
+		dotSnykFileExcludesEnabled: dotSnykFileExcludesEnabled,
+		uploadedFiles:              make(map[string]bool),
 	}
-	return &codeClientSarif.SarifResponse{}, "", nil
+	srv.server = httptest.NewServer(http.HandlerFunc(srv.handle))
+	t.Cleanup(srv.server.Close)
+	return srv
 }
 
-func (c *bddCapturingCodeScannerClient) Upload(context.Context, string, scan.Target, <-chan string, map[string]bool) (bundle.Bundle, error) {
-	return nil, errors.New("not implemented")
+func (srv *bddCodeApiServer) handle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/v1/cli-config/settings/sast":
+		srv.handleSastSettings(w)
+	case r.Method == http.MethodGet && r.URL.Path == "/filters":
+		srv.handleFilters(w)
+	case r.Method == http.MethodPost && r.URL.Path == "/bundle":
+		srv.handleBundle(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/analysis":
+		srv.handleAnalysis(w)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/feature_flags/evaluation"):
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{}})
+	default:
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false})
+	}
 }
 
-func (c *bddCapturingCodeScannerClient) UploadAndAnalyzeLegacy(
-	ctx context.Context,
-	requestID string,
-	target scan.Target,
-	_ string,
-	files <-chan string,
-	changedFiles map[string]bool,
-	statusChannel chan<- scan.LegacyScanStatus,
-) (*codeClientSarif.SarifResponse, string, error) {
-	defer close(statusChannel)
-	return c.UploadAndAnalyze(ctx, requestID, target, files, changedFiles)
+func (srv *bddCodeApiServer) handleSastSettings(w http.ResponseWriter) {
+	srv.mu.Lock()
+	srv.sastSettingsCalled = true
+	srv.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"sastEnabled":                true,
+		"dotSnykFileExcludesEnabled": srv.dotSnykFileExcludesEnabled,
+		"localCodeEngine":            map[string]any{"enabled": false},
+	})
+}
+
+func (srv *bddCodeApiServer) handleFilters(w http.ResponseWriter) {
+	srv.mu.Lock()
+	srv.filtersCalled = true
+	srv.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"extensions":  []string{".go"},
+		"configFiles": []string{".snyk"},
+	})
+}
+
+func (srv *bddCodeApiServer) handleBundle(w http.ResponseWriter, r *http.Request) {
+	files, err := decodeDeepcodeBundleRequest(r)
+	srv.mu.Lock()
+	srv.bundleCalled = true
+	if err != nil && srv.serverErr == nil {
+		srv.serverErr = err
+	}
+	for p := range files {
+		srv.uploadedFiles[strings.TrimPrefix(p, "/")] = true
+	}
+	srv.mu.Unlock()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"bundleHash":   "bdd-test-bundle-hash",
+		"missingFiles": []string{},
+	})
+}
+
+func (srv *bddCodeApiServer) handleAnalysis(w http.ResponseWriter) {
+	srv.mu.Lock()
+	srv.analysisCalled = true
+	srv.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"status":   "COMPLETE",
+		"progress": 1.0,
+		"runs":     []any{map[string]any{"results": []any{}}},
+	})
+}
+
+func (srv *bddCodeApiServer) verifyAndGetUploadedFiles() (map[string]bool, error) {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	if srv.serverErr != nil {
+		return nil, fmt.Errorf("mock Code API server error: %w", srv.serverErr)
+	}
+	if !srv.sastSettingsCalled || !srv.filtersCalled || !srv.bundleCalled || !srv.analysisCalled {
+		return nil, fmt.Errorf(
+			"expected full code-client-go HTTP flow (sastSettings=%t, filters=%t, bundle=%t, analysis=%t)",
+			srv.sastSettingsCalled, srv.filtersCalled, srv.bundleCalled, srv.analysisCalled,
+		)
+	}
+	return srv.uploadedFiles, nil
+}
+
+func decodeDeepcodeBundleRequest(r *http.Request) (map[string]string, error) {
+	var reader io.Reader = r.Body
+	if r.Header.Get("Content-Encoding") == "gzip" {
+		gz, err := gzip.NewReader(r.Body)
+		if err != nil {
+			return nil, fmt.Errorf("creating gzip reader: %w", err)
+		}
+		defer func() { _ = gz.Close() }()
+		reader = base64.NewDecoder(base64.StdEncoding, gz)
+	}
+
+	raw, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("reading bundle request body: %w", err)
+	}
+
+	var files map[string]string
+	if err := json.Unmarshal(raw, &files); err != nil {
+		return nil, fmt.Errorf("unmarshaling bundle request body: %w", err)
+	}
+	return files, nil
 }
 
 func (s *bddSteps) aWorkspaceFolderWithExclusionRules() error {
@@ -1969,24 +2065,22 @@ func (s *bddSteps) setOrgLocalFileExcludes(enabled bool) error {
 }
 
 func (s *bddSteps) aSnykCodeScanRunsOnTheFolder() error {
-	enabled := s.dotSnykFileExcludesEnabled
-	sastSettings := &sast_contract.SastResponse{
-		SastEnabled:                true,
-		DotSnykFileExcludesEnabled: &enabled,
-	}
+	apiServer := newBDDCodeApiServer(s.scenarioT, s.dotSnykFileExcludesEnabled)
 
 	conf := s.engine.GetConfiguration()
-	types.SetSastSettings(conf, s.excludeFolderPath, sastSettings)
+	// Clear the static value set by UnitTestWithEngine while preserving the
+	// code-client-go default callback that fetches /v1/cli-config/settings/sast.
+	conf.Set(codeClientPkg.ConfigurationSastSettings, nil)
+	config.UpdateApiEndpointsOnConfig(conf, apiServer.server.URL)
+	s.scenarioT.Setenv(config.DeeproxyApiUrlKey, apiServer.server.URL)
 
-	ffService := featureflag.NewFakeService()
-	ffService.Conf = conf
-	ffService.SastSettings = sastSettings
-	ffService.Flags[gafUtils.FF_GITIGNORE_RESPECT_TRACKED_FILES] = true
+	ffService := featureflag.New(conf, s.engine.GetLogger(), s.engine, s.deps.ConfigResolver)
+	ffService.Override(gafUtils.FF_GITIGNORE_RESPECT_TRACKED_FILES, true)
+	ffService.Override(featureflag.SnykCodeConsistentIgnores, false)
 
 	folderConfig := config.GetFolderConfigFromEngine(s.engine, s.deps.ConfigResolver, s.excludeFolderPath, s.engine.GetLogger())
 	ffService.PopulateFolderConfig(folderConfig)
 
-	capturingClient := &bddCapturingCodeScannerClient{folderPath: s.excludeFolderPath}
 	codeErrorReporter := code.NewCodeErrorReporter(error_reporting.NewTestErrorReporter(s.engine))
 	codeScanner := code.New(
 		s.engine,
@@ -1998,9 +2092,7 @@ func (s *bddSteps) aSnykCodeScanRunsOnTheFolder() error {
 		s.deps.Notifier,
 		code.NewCodeInstrumentor(),
 		codeErrorReporter,
-		func(_ *code.Scanner, _ *types.FolderConfig) (codeClient.CodeScanner, error) {
-			return capturingClient, nil
-		},
+		code.CreateCodeScanner,
 		s.deps.ConfigResolver,
 		testutil.NewDrainedProgressTracker(),
 	)
@@ -2009,12 +2101,17 @@ func (s *bddSteps) aSnykCodeScanRunsOnTheFolder() error {
 	if _, err := codeScanner.Scan(scanCtx, ""); err != nil {
 		return fmt.Errorf("Snyk Code scan failed: %w", err)
 	}
-	s.capturedCodeScanRelFileSet = capturingClient.relFiles
+
+	uploadedFiles, err := apiServer.verifyAndGetUploadedFiles()
+	if err != nil {
+		return err
+	}
+	s.capturedCodeScanRelFileSet = uploadedFiles
 	return nil
 }
 
 func (s *bddSteps) theScanIncludesDotSnykAndDcignoreFiles() error {
-	for _, want := range []string{"main.go", "snyk_excluded.go", "dcignore_excluded.go"} {
+	for _, want := range []string{"main.go", "snyk_excluded.go", "dcignore_excluded.go", ".snyk"} {
 		if !s.capturedCodeScanRelFileSet[want] {
 			return fmt.Errorf("expected %s to be included in scanned files, got %v", want, s.capturedCodeScanRelFileSet)
 		}
@@ -2030,8 +2127,10 @@ func (s *bddSteps) theScanExcludesGitignoreFiles() error {
 }
 
 func (s *bddSteps) theScanExcludesAllRuleMatchedFiles() error {
-	if !s.capturedCodeScanRelFileSet["main.go"] {
-		return fmt.Errorf("expected main.go to be included in scanned files, got %v", s.capturedCodeScanRelFileSet)
+	for _, want := range []string{"main.go", ".snyk"} {
+		if !s.capturedCodeScanRelFileSet[want] {
+			return fmt.Errorf("expected %s to be included in scanned files, got %v", want, s.capturedCodeScanRelFileSet)
+		}
 	}
 	for _, excluded := range []string{"snyk_excluded.go", "dcignore_excluded.go", "gitignore_excluded.go"} {
 		if s.capturedCodeScanRelFileSet[excluded] {
