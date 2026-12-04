@@ -106,6 +106,9 @@ func TestInit(t *testing.T, engine workflow.Engine, tokenService types.TokenServ
 	}
 
 	localSnykCli := cli.NewExecutor(engine, localErrorReporter, localNotifier, localConfigResolver)
+	if err := cli.RegisterLegacyCLIBridge(engine, localSnykCli); err != nil {
+		logger.Error().Err(err).Msg("failed to register legacycli bridge")
+	}
 	localCLIInitializer := cli.NewInitializer(gafConfiguration, logger, localErrorReporter, localInstaller, localNotifier, localSnykCli, localConfigResolver)
 	localAuthInitializer := authentication.NewInitializer(gafConfiguration, logger, localAuthenticationService, localErrorReporter, localNotifier, localConfigResolver)
 	localScanInitializer := initialize.NewDelegatingInitializer(
