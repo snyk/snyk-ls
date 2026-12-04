@@ -26,8 +26,6 @@ import (
 
 	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/application/di"
-	"github.com/snyk/snyk-ls/infrastructure/cli"
-	"github.com/snyk/snyk-ls/infrastructure/cli/cli_constants"
 	"github.com/snyk/snyk-ls/internal/testutil"
 )
 
@@ -119,28 +117,4 @@ func TestInit_ParallelSafe(t *testing.T) {
 				"instances %d and %d share the same Notifier — global state leak", i, j)
 		}
 	}
-}
-
-func TestInit_RegistersLegacyCLIBridgeInStandaloneMode(t *testing.T) {
-	engine, tokenService := testutil.UnitTestWithEngine(t)
-	engine.GetConfiguration().Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_STANDALONE)
-
-	deps := di.Init(engine, tokenService)
-	t.Cleanup(deps.TreeEmitter.Dispose)
-	t.Cleanup(deps.ScanCancel)
-
-	_, ok := engine.GetWorkflow(cli.LegacyCLIWorkflowID)
-	assert.True(t, ok, "standalone di.Init must register flw://legacycli for ostest/unified OSS scans")
-}
-
-func TestInit_SkipsLegacyCLIBridgeInExtensionMode(t *testing.T) {
-	engine, tokenService := testutil.UnitTestWithEngine(t)
-	engine.GetConfiguration().Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_EXTENSION)
-
-	deps := di.Init(engine, tokenService)
-	t.Cleanup(deps.TreeEmitter.Dispose)
-	t.Cleanup(deps.ScanCancel)
-
-	_, ok := engine.GetWorkflow(cli.LegacyCLIWorkflowID)
-	assert.False(t, ok, "extension mode must not overwrite the CLI-provided legacycli workflow")
 }

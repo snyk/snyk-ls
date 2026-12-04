@@ -151,11 +151,6 @@ func Init(engine workflow.Engine, tokenService types.TokenService) Dependencies 
 	localSnykCli := cli.NewExecutor(engine, localErrorReporter, localNotifier, localConfigResolver)
 	if gafConfiguration.GetString(cli_constants.EXECUTION_MODE_KEY) == cli_constants.EXECUTION_MODE_VALUE_EXTENSION {
 		localSnykCli = cli.NewExtensionExecutor(engine, localConfigResolver)
-	} else if err := cli.RegisterLegacyCLIBridge(engine, localSnykCli); err != nil {
-		// Standalone LS must bridge flw://legacycli to the CLI binary so ostest /
-		// unified OSS scans can resolve dependency graphs. Extension mode already
-		// has the real workflow from the embedding CLI.
-		logger.Error().Err(err).Msg("failed to register legacycli bridge")
 	}
 
 	localCodeInstrumentor := code.NewCodeInstrumentor()
