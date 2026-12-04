@@ -72,6 +72,7 @@ const maxAutoExpandIssues = 50
 
 // TreeBuilder constructs a TreeViewData hierarchy from workspace folder data.
 type TreeBuilder struct {
+	logger            *zerolog.Logger
 	expandState       *ExpandState
 	totalIssues       int // set during BuildTreeFromFolderData for auto-expand decisions
 	productScanStates map[types.FilePath]map[product.Product]bool
@@ -79,14 +80,14 @@ type TreeBuilder struct {
 	pendingAutoExpand map[string]bool // deferred auto-expand writes applied after build
 }
 
-// NewTreeBuilder creates a new TreeBuilder with the given expand state.
+// NewTreeBuilder creates a new TreeBuilder with the given logger and expand state.
 // If expandState is nil, default expand behavior is used (folder/product expanded, file collapsed).
-func NewTreeBuilder(expandState ...*ExpandState) *TreeBuilder {
+func NewTreeBuilder(logger *zerolog.Logger, expandState ...*ExpandState) *TreeBuilder {
 	var es *ExpandState
 	if len(expandState) > 0 && expandState[0] != nil {
 		es = expandState[0]
 	}
-	return &TreeBuilder{expandState: es}
+	return &TreeBuilder{logger: logger, expandState: es}
 }
 
 // SetProductScanStates sets the per-(folder, product) scan-in-progress state.
@@ -146,8 +147,7 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		if cfg != nil {
 			fd.ConsistentIgnoresEnabled = cfg.GetFeatureFlag(featureflag.SnykCodeConsistentIgnores)
 			if conf := cfg.Conf(); conf != nil {
-				nopLogger := zerolog.Nop()
-				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, &nopLogger)
+				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, b.logger)
 				fd.OrganizationSetByUser = types.ReadFolderConfigSnapshot(conf, cfg.FolderPath).OrgSetByUser
 
 				// Agent Fix is gated per-folder here (each folder's Code node reflects its

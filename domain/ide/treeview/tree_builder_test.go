@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/golang/mock/gomock"
+	"github.com/rs/zerolog"
 	"github.com/snyk/code-client-go/pkg/code/sast_contract"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1049,7 +1050,7 @@ func TestBuildTree_MultipleUntrustedFolders_BannerListsAllAndOneNodeEach(t *test
 	ws.EXPECT().GetFolderTrust().Return(nil, []types.Folder{u1, u2, u3}).AnyTimes()
 
 	// NewTreeBuilder suffices — all folders are untrusted and bypass scan-state logic.
-	data := NewTreeBuilder().BuildTree(ws)
+	data := newTestTreeBuilder().BuildTree(ws)
 
 	// Layout: banner at index 0, then one dimmed node per folder in order.
 	require.Len(t, data.Nodes, 4, "banner + one node per untrusted folder (3)")
@@ -2303,10 +2304,16 @@ func allScansCompleteForFolder(folderPath types.FilePath) map[types.FilePath]map
 	}
 }
 
+// newTestTreeBuilder returns a TreeBuilder with a nop logger for unit tests.
+func newTestTreeBuilder(opts ...*ExpandState) *TreeBuilder {
+	nop := zerolog.Nop()
+	return NewTreeBuilder(&nop, opts...)
+}
+
 // newBuilderWithCompletedScans creates a TreeBuilder with all product scans marked as complete
 // for the default "/project" folder used in tests.
 func newBuilderWithCompletedScans(opts ...*ExpandState) *TreeBuilder {
-	b := NewTreeBuilder(opts...)
+	b := newTestTreeBuilder(opts...)
 	b.SetProductScanStates(allScansCompleteForFolder("/project"))
 	return b
 }
@@ -2314,7 +2321,7 @@ func newBuilderWithCompletedScans(opts ...*ExpandState) *TreeBuilder {
 // helper to filter children by type
 func TestBuildIssueNodes_NilAdditionalData_NoPanic(t *testing.T) {
 	testutil.UnitTest(t)
-	builder := NewTreeBuilder()
+	builder := newTestTreeBuilder()
 
 	issueWithNilAD := &snyk.Issue{
 		ID:               "nil-ad-issue",

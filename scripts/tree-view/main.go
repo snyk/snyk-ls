@@ -27,6 +27,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/rs/zerolog"
+
 	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/domain/ide/treeview"
 	"github.com/snyk/snyk-ls/domain/snyk"
@@ -39,7 +41,7 @@ func main() {
 	logger := engine.GetLogger()
 
 	// Build example tree data
-	data := buildExampleTreeData()
+	data := buildExampleTreeData(logger)
 
 	// Render tree view HTML — this is exactly what IDEs receive
 	treeRenderer, err := treeview.NewTreeHtmlRenderer(logger)
@@ -141,8 +143,8 @@ func replaceIDEPlaceholders(html string) string {
 	return html
 }
 
-func buildExampleTreeData() treeview.TreeViewData {
-	builder := treeview.NewTreeBuilder()
+func buildExampleTreeData(logger *zerolog.Logger) treeview.TreeViewData {
+	builder := treeview.NewTreeBuilder(logger)
 
 	supportedTypes := map[product.FilterableIssueType]bool{
 		product.FilterableIssueTypeCodeSecurity:         true,

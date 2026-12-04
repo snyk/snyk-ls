@@ -77,7 +77,7 @@ func TestGetTreeViewCommand_Execute_WithScanStates_ShowsFileNodes(t *testing.T) 
 	engine := testutil.UnitTest(t)
 
 	// Build tree data directly to verify the scan state path
-	builder := treeview.NewTreeBuilder(treeview.GlobalExpandState())
+	builder := treeview.NewTreeBuilder(engine.GetLogger(), treeview.GlobalExpandState())
 	builder.SetProductScanStates(map[types.FilePath]map[product.Product]bool{
 		"/project": {product.ProductCode: false},
 	})
