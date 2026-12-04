@@ -163,8 +163,8 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	sc.Given(`^Snyk Code is not enabled for that organization$`, func() error {
 		return s.runOnScenarioGoroutine(s.snykCodeIsNotEnabledForThatOrganization)
 	})
-	sc.Then(`^the Code node tooltip says "([^"]*)"$`, func(ctx context.Context, tooltip string) error {
-		return s.runOnScenarioGoroutine(func() error { return s.theCodeNodeTooltipSays(ctx, tooltip) })
+	sc.Then(`^the Code node tooltip starts with "([^"]*)"$`, func(ctx context.Context, tooltip string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theCodeNodeTooltipStartsWith(ctx, tooltip) })
 	})
 	sc.Given(`^the developer has an established baseline (?:with|for one product with) one known issue$`, func() error {
 		return s.runOnScenarioGoroutine(s.developerHasEstablishedBaseline)
@@ -979,7 +979,6 @@ func (s *bddSteps) issueTreeViewShowsTheSecurityIssue(ctx context.Context) error
 func (s *bddSteps) theWorkspaceFoldersOrganizationWas(org, source string) error {
 	fileDir := types.FilePath(s.scenarioT.TempDir())
 	s.deltaFileDir = fileDir
-	s.deltaFilePath = types.FilePath(filepath.Join(string(fileDir), "app.go"))
 
 	conf := s.engine.GetConfiguration()
 	if source == "chosen in settings" {
@@ -991,21 +990,21 @@ func (s *bddSteps) theWorkspaceFoldersOrganizationWas(org, source string) error 
 }
 
 func (s *bddSteps) snykCodeIsNotEnabledForThatOrganization() error {
+	if s.deltaFileDir == "" {
+		return errors.New("no workspace folder organization was set up for this scenario")
+	}
 	addFolderToWorkspace(s.scenarioT, s.engine, s.deps, s.deltaFileDir)
 	s.scanStateAggregator.Init([]types.FilePath{s.deltaFileDir})
 	s.scanStateAggregator.SetScanDone(s.deltaFileDir, product.ProductCode, false, errors.New(utils.ErrSnykCodeNotEnabled))
 	return nil
 }
 
-func (s *bddSteps) theCodeNodeTooltipSays(ctx context.Context, tooltip string) error {
+func (s *bddSteps) theCodeNodeTooltipStartsWith(ctx context.Context, tooltip string) error {
+	if err := s.editorAsksForTheIssueTreeView(ctx); err != nil {
+		return err
+	}
 	expected := `title="` + html.EscapeString(tooltip)
-	found := s.awaitCondition(func() bool {
-		if err := s.editorAsksForTheIssueTreeView(ctx); err != nil {
-			return false
-		}
-		return strings.Contains(s.lastTreeViewHTML, expected)
-	})
-	if !found {
+	if !strings.Contains(s.lastTreeViewHTML, expected) {
 		return fmt.Errorf("expected the issue tree view to contain a tooltip starting with %q, it did not", tooltip)
 	}
 	return nil
