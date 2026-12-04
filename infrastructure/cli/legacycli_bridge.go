@@ -33,7 +33,7 @@ import (
 
 // LegacyCLIWorkflowID identifies the legacy TypeScript CLI workflow that
 // cli-extension-os-flows and cli-extension-dep-graph invoke for SCA resolution.
-var LegacyCLIWorkflowID = workflow.NewWorkflowIdentifier("legacycli")
+var LegacyCLIWorkflowID = workflow.NewWorkflowIdentifier("legacycli") //nolint:gochecknoglobals // effectively a package-level constant — immutable after init
 
 // RegisterLegacyCLIBridge registers a "legacycli" workflow that shells out to the
 // Snyk CLI binary via executor. Standalone LS needs this bridge because the
