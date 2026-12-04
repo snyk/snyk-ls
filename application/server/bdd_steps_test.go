@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +38,7 @@ import (
 	"github.com/snyk/snyk-ls/infrastructure/code"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/infrastructure/snyk_api"
+	"github.com/snyk/snyk-ls/infrastructure/utils"
 	"github.com/snyk/snyk-ls/internal/folderconfig"
 	"github.com/snyk/snyk-ls/internal/observability/error_reporting"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
@@ -154,6 +156,15 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	})
 	sc.Then(`^the issue tree view shows the security issue$`, func(ctx context.Context) error {
 		return s.runOnScenarioGoroutine(func() error { return s.issueTreeViewShowsTheSecurityIssue(ctx) })
+	})
+	sc.Given(`^the workspace folder's organization "([^"]*)" was (auto-selected|chosen in settings)$`, func(org, source string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theWorkspaceFoldersOrganizationWas(org, source) })
+	})
+	sc.Given(`^Snyk Code is not enabled for that organization$`, func() error {
+		return s.runOnScenarioGoroutine(s.snykCodeIsNotEnabledForThatOrganization)
+	})
+	sc.Then(`^the Code node tooltip says "([^"]*)"$`, func(ctx context.Context, tooltip string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theCodeNodeTooltipSays(ctx, tooltip) })
 	})
 	sc.Given(`^the developer has an established baseline (?:with|for one product with) one known issue$`, func() error {
 		return s.runOnScenarioGoroutine(s.developerHasEstablishedBaseline)
@@ -961,6 +972,41 @@ func (s *bddSteps) issueTreeViewShowsTheSecurityIssue(ctx context.Context) error
 	})
 	if !found {
 		return fmt.Errorf("expected the issue tree view to contain a security issue, it did not")
+	}
+	return nil
+}
+
+func (s *bddSteps) theWorkspaceFoldersOrganizationWas(org, source string) error {
+	fileDir := types.FilePath(s.scenarioT.TempDir())
+	s.deltaFileDir = fileDir
+	s.deltaFilePath = types.FilePath(filepath.Join(string(fileDir), "app.go"))
+
+	conf := s.engine.GetConfiguration()
+	if source == "chosen in settings" {
+		types.SetPreferredOrgAndOrgSetByUser(conf, fileDir, org, true)
+	} else {
+		types.SetAutoDeterminedOrg(conf, fileDir, org)
+	}
+	return nil
+}
+
+func (s *bddSteps) snykCodeIsNotEnabledForThatOrganization() error {
+	addFolderToWorkspace(s.scenarioT, s.engine, s.deps, s.deltaFileDir)
+	s.scanStateAggregator.Init([]types.FilePath{s.deltaFileDir})
+	s.scanStateAggregator.SetScanDone(s.deltaFileDir, product.ProductCode, false, errors.New(utils.ErrSnykCodeNotEnabled))
+	return nil
+}
+
+func (s *bddSteps) theCodeNodeTooltipSays(ctx context.Context, tooltip string) error {
+	expected := `title="` + html.EscapeString(tooltip)
+	found := s.awaitCondition(func() bool {
+		if err := s.editorAsksForTheIssueTreeView(ctx); err != nil {
+			return false
+		}
+		return strings.Contains(s.lastTreeViewHTML, expected)
+	})
+	if !found {
+		return fmt.Errorf("expected the issue tree view to contain a tooltip starting with %q, it did not", tooltip)
 	}
 	return nil
 }
