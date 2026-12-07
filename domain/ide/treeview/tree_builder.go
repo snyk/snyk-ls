@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 
 	"github.com/snyk/snyk-ls/application/config"
@@ -992,6 +993,9 @@ func productDisabledTooltip(p product.Product, scanError string, organization st
 	switch scanError {
 	case utils.ErrSnykCodeNotEnabled, utils.ErrSnykSecretsNotEnabled:
 		if organization != "" {
+			if _, err := uuid.Parse(organization); err == nil {
+				organization = "ID " + organization
+			}
 			source := "auto-selected"
 			if organizationSetByUser {
 				source = "chosen in settings"

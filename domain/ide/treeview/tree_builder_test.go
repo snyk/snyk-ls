@@ -1702,6 +1702,29 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				wantNotContains: []string{"auto-selected"},
 			},
 			{
+				name:                  "Code with an organization known only by its ID labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected)",
+					"org admin",
+				},
+			},
+			{
+				name:                  "Code with an organization ID chosen in settings labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "6F1C2B9E-3A4D-4E5F-8A7B-9C0D1E2F3A4B",
+				organizationSetByUser: true,
+				wantContains: []string{
+					"disabled for your Snyk organization (ID 6F1C2B9E-3A4D-4E5F-8A7B-9C0D1E2F3A4B, chosen in settings)",
+				},
+			},
+			{
 				name:                  "Secrets with auto-selected organization names it",
 				product:               product.ProductSecrets,
 				issueType:             product.FilterableIssueTypeSecrets,
