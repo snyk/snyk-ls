@@ -48,7 +48,6 @@ const (
 	tokenSecretNameForRiskScore       = "SNYK_TOKEN_OSTEST"
 	FeatureFlagRiskScore              = "internal_snyk_cli_experimental_risk_score"
 	FeatureFlagRiskScoreInCLI         = "internal_snyk_cli_experimental_risk_score_in_cli"
-	featureFlagUnifiedTestAPIOsCLI    = "internal_snyk_cli_use_unified_test_api_for_os_cli_test"
 	featureFlagOptOutUnifiedTestAPIOs = "internal_snyk_cli_opt_out_unified_test_api_rollout"
 )
 
@@ -190,7 +189,6 @@ func setRiskScoreFeatureFlagsFromGafConfig(t *testing.T, engine workflow.Engine,
 	engineConfig := engine.GetConfiguration()
 	engineConfig.Set(FeatureFlagRiskScore, enabled)
 	engineConfig.Set(FeatureFlagRiskScoreInCLI, enabled)
-	engineConfig.Set(featureFlagUnifiedTestAPIOsCLI, false)
 	engineConfig.Set(featureFlagOptOutUnifiedTestAPIOs, true)
 	folderConfig := config.GetFolderConfigFromEngine(engine, testutil.DefaultConfigResolver(engine), types.FilePath(cloneTargetDirString), engine.GetLogger())
 	folderConfig.SetFeatureFlag("useExperimentalRiskScore", engineConfig.GetBool(FeatureFlagRiskScore))

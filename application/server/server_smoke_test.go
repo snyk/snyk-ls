@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -767,14 +768,15 @@ func checkOnlyOneQuickFixCodeAction(t *testing.T, jsonRPCRecorder *testsupport.J
 	}
 	checkForScanParams(t, jsonRPCRecorder, cloneTargetDir, product.ProductOpenSource)
 
-	var lastSummary string
+	var lastIssues atomic.Value
 	ok := assert.Eventually(t, func() bool {
 		issueList := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductOpenSource, types.FilePath(cloneTargetDir))
-		lastSummary = summarizeQuickFixes(t, issueList, loc)
+		lastIssues.Store(issueList)
 		return verifyQuickFixActions(t, issueList, loc)
-	}, 2*time.Minute, time.Second, "expected quickfix code actions with correct singular/plural issue counts")
+	}, 2*time.Minute, time.Millisecond, "expected quickfix code actions with correct singular/plural issue counts")
 	if !ok {
-		t.Logf("last quickfix state: %s", lastSummary)
+		issueList, _ := lastIssues.Load().([]types.ScanIssue)
+		t.Logf("last quickfix state: %s", summarizeQuickFixes(t, issueList, loc))
 	}
 }
 
