@@ -816,10 +816,10 @@ func upgradeTitlesForIssue(t *testing.T, issue types.ScanIssue, loc server.Local
 var upgradeFixCountPattern = regexp.MustCompile(`and fix (\d+) (issues?)(?: \(\d+ unfixable\))?$`)
 
 // verifyQuickFixActions requires every "Upgrade to" quickfix to use the singular for one issue and the plural
-// otherwise, at most one such quickfix per issue, and an upgrade quickfix with several fixes on line 46 (tap).
+// otherwise, at most one such quickfix per issue, and an upgrade quickfix on line 19 (cfenv) and line 46 (tap).
 func verifyQuickFixActions(t *testing.T, issueList []types.ScanIssue, loc server.Local) bool {
 	t.Helper()
-	tapHit := false
+	upgradeFound := map[int]bool{19: false, 46: false}
 	for _, issue := range issueList {
 		titles := upgradeTitlesForIssue(t, issue, loc)
 		if len(titles) > 1 {
@@ -834,12 +834,17 @@ func verifyQuickFixActions(t *testing.T, issueList []types.ScanIssue, loc server
 			if err != nil || (fixable > 1) != (match[2] == "issues") {
 				return false
 			}
-			if issue.Range.Start.Line == 46 && fixable > 1 {
-				tapHit = true
+			if _, required := upgradeFound[issue.Range.Start.Line]; required {
+				upgradeFound[issue.Range.Start.Line] = true
 			}
 		}
 	}
-	return tapHit
+	for _, found := range upgradeFound {
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func checkOnlyOneCodeLens(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, cloneTargetDir string, loc server.Local) {
