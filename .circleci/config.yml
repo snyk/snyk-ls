@@ -7,13 +7,11 @@ jobs:
   security-scans:
     resource_class: small
     docker:
-      - image: cimg/go:1.26.6
+      - image: cimg/go:1.27.3
     steps:
       - checkout
       - prodsec/security_scans:
           mode: auto
-          open-source-agentic-fix-enabled: true
-          open-source-agentic-fix-base-branch: main
           open-source-additional-arguments: --exclude=testdata
           iac-scan: disabled
 

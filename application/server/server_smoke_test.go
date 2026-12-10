@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -767,72 +768,85 @@ func checkOnlyOneQuickFixCodeAction(t *testing.T, jsonRPCRecorder *testsupport.J
 	}
 	checkForScanParams(t, jsonRPCRecorder, cloneTargetDir, product.ProductOpenSource)
 
-	assert.Eventually(t, func() bool {
+	var lastIssues atomic.Value
+	ok := assert.Eventually(t, func() bool {
 		issueList := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductOpenSource, types.FilePath(cloneTargetDir))
+		lastIssues.Store(issueList)
 		return verifyQuickFixActions(t, issueList, loc)
 	}, 2*time.Minute, time.Millisecond, "expected quickfix code actions with correct singular/plural issue counts")
-}
-
-func verifyQuickFixActions(t *testing.T, issueList []types.ScanIssue, loc server.Local) bool {
-	t.Helper()
-	found, errorhandler, tap := false, false, false
-	for _, issue := range issueList {
-		violated, ef, tf := verifyQuickFixForIssue(t, issue, loc)
-		if violated {
-			// A correctness rule was violated (e.g. wrong title format or >1 upgrade action).
-			return false
-		}
-		found = found || ef || tf
-		errorhandler = errorhandler || ef
-		tap = tap || tf
+	if !ok {
+		issueList, _ := lastIssues.Load().([]types.ScanIssue)
+		t.Logf("last quickfix state: %s", summarizeQuickFixes(t, issueList, loc))
 	}
-	return found && errorhandler && tap
 }
 
-// verifyQuickFixForIssue checks code actions for a single issue.
-// violated=true means a correctness rule was broken and the test should fail.
-// Transient errors (network, unmarshal) are treated as a soft skip (violated=false, no hits).
-func verifyQuickFixForIssue(t *testing.T, issue types.ScanIssue, loc server.Local) (violated, errorhandlerHit, tapHit bool) {
+func summarizeQuickFixes(t *testing.T, issueList []types.ScanIssue, loc server.Local) string {
 	t.Helper()
-	params := sglsp.CodeActionParams{
+	issuesPerLine := map[int]int{}
+	upgradeTitles := map[string]int{}
+	for _, issue := range issueList {
+		issuesPerLine[issue.Range.Start.Line]++
+		for _, title := range upgradeTitlesForIssue(t, issue, loc) {
+			upgradeTitles[fmt.Sprintf("line %d: %s", issue.Range.Start.Line, title)]++
+		}
+	}
+	return fmt.Sprintf("issues=%d issuesPerLine=%v upgradeTitles=%v", len(issueList), issuesPerLine, upgradeTitles)
+}
+
+func upgradeTitlesForIssue(t *testing.T, issue types.ScanIssue, loc server.Local) []string {
+	t.Helper()
+	response, err := loc.Client.Call(t.Context(), "textDocument/codeAction", sglsp.CodeActionParams{
 		TextDocument: sglsp.TextDocumentIdentifier{URI: uri.PathToUri(issue.FilePath)},
 		Range:        issue.Range,
-	}
-	response, err := loc.Client.Call(t.Context(), "textDocument/codeAction", params)
+	})
 	if err != nil {
-		// Transient: skip this issue without failing.
-		return false, false, false
+		return nil
 	}
 	var actions []types.LSPCodeAction
 	if err = response.UnmarshalResult(&actions); err != nil {
-		// Transient: skip this issue without failing.
-		return false, false, false
+		return nil
 	}
-
-	quickFixCount := 0
+	var titles []string
 	for _, action := range actions {
-		if !strings.Contains(action.Title, "Upgrade to") {
-			continue
-		}
-		quickFixCount++
-		if issue.Range.Start.Line == 25 {
-			if !strings.Contains(action.Title, "and fix 1 issue") || strings.Contains(action.Title, "and fix 1 issues") {
-				return true, false, false
-			}
-			errorhandlerHit = true
-		}
-		if issue.Range.Start.Line == 46 {
-			if !strings.Contains(action.Title, "and fix ") || !strings.Contains(action.Title, " issues") {
-				return true, false, false
-			}
-			tapHit = true
+		if strings.Contains(action.Title, "Upgrade to") {
+			titles = append(titles, action.Title)
 		}
 	}
-	if quickFixCount > 1 {
-		// Correctness violation: more than one "Upgrade to" action for a single issue.
-		return true, false, false
+	return titles
+}
+
+var upgradeFixCountPattern = regexp.MustCompile(`and fix (\d+) (issues?)(?: \(\d+ unfixable\))?$`)
+
+// verifyQuickFixActions requires every "Upgrade to" quickfix to use the singular for one issue and the plural
+// otherwise, at most one such quickfix per issue, and an upgrade quickfix on line 19 (cfenv) and line 46 (tap).
+func verifyQuickFixActions(t *testing.T, issueList []types.ScanIssue, loc server.Local) bool {
+	t.Helper()
+	upgradeFound := map[int]bool{19: false, 46: false}
+	for _, issue := range issueList {
+		titles := upgradeTitlesForIssue(t, issue, loc)
+		if len(titles) > 1 {
+			return false
+		}
+		for _, title := range titles {
+			match := upgradeFixCountPattern.FindStringSubmatch(title)
+			if match == nil {
+				return false
+			}
+			fixable, err := strconv.Atoi(match[1])
+			if err != nil || (fixable > 1) != (match[2] == "issues") {
+				return false
+			}
+			if _, required := upgradeFound[issue.Range.Start.Line]; required {
+				upgradeFound[issue.Range.Start.Line] = true
+			}
+		}
 	}
-	return false, errorhandlerHit, tapHit
+	for _, found := range upgradeFound {
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 func checkOnlyOneCodeLens(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, cloneTargetDir string, loc server.Local) {
@@ -1012,21 +1026,29 @@ func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorde
 }
 
 // assertDeltaNewIssuesInFile waits for delta issues to be published and asserts that
-// new issues are only reported for the expected file path.
+// new issues are only reported for the expected file path. Fails fast if diagnostics
+// arrive without any IsNew=true issues instead of waiting for the full timeout.
 func assertDeltaNewIssuesInFile(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, folderPath types.FilePath, expectedNewIssuePath string) {
 	t.Helper()
-	var issueList []types.ScanIssue
 	assert.Eventually(t, func() bool {
-		issueList = getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductCode, folderPath)
-		return len(issueList) > 0
-	}, maxIntegTestDuration, time.Millisecond)
-
-	for _, issue := range issueList {
-		if issue.IsNew {
-			issuePath := filepath.Clean(string(issue.FilePath))
-			assert.Equal(t, expectedNewIssuePath, issuePath, "new issue should only be from the expected file: %s", string(issue.FilePath))
+		currentIssues := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductCode, folderPath)
+		if len(currentIssues) == 0 {
+			return false
 		}
-	}
+		hasNewIssue := false
+		for _, issue := range currentIssues {
+			if issue.IsNew {
+				hasNewIssue = true
+				issuePath := filepath.Clean(string(issue.FilePath))
+				assert.Equal(t, expectedNewIssuePath, issuePath, "new issue filepath")
+			}
+		}
+		if !hasNewIssue {
+			assert.Fail(t, "diagnostics received but no issues with IsNew=true")
+			return true
+		}
+		return hasNewIssue
+	}, maxIntegTestDuration, time.Millisecond)
 }
 
 func checkAutofixDiffs(t *testing.T, engine workflow.Engine, issueList []types.ScanIssue, loc server.Local, recorder *testsupport.JsonRPCRecorder) {

@@ -11,6 +11,7 @@ This document describes the complete configuration architecture of the Snyk Lang
 - [Precedence Resolution](#precedence-resolution)
 - [Effective Organization](#effective-organization)
 - [Remote Configuration (LDX-Sync)](#remote-configuration-ldx-sync)
+- [Remote Repository URL Override](#remote-repository-url-override)
 - [Locked Fields](#locked-fields)
 - [IDE ↔ LS Protocol](#ide--ls-protocol)
 - [FolderConfig](#folderconfig)
@@ -174,6 +175,8 @@ When `conf.AddFlagSet(fs)` is called, GAF indexes annotations into lookup maps. 
 **Machine scope (32):** `api_endpoint`, `code_endpoint`, `authentication_method`, `proxy_http`, `proxy_https`, `proxy_no_proxy`, `proxy_insecure`, `auto_configure_mcp_server`, `publish_security_at_inception_rules`, `trust_enabled`, `binary_base_url`, `cli_path`, `automatic_download`, `cli_release_channel`, `organization`, `automatic_authentication`, `cli_insecure`, `format`, `device_id`, `offline`, `user_settings_path`, `hover_verbosity`, `client_protocol_version`, `os_platform`, `os_arch`, `runtime_name`, `runtime_version`, `trusted_folders`, `secure_at_inception_execution_frequency`, `llm_provider`, `llm_base_url`, `llm_model`
 
 **Folder scope (29):** `severity_filter_critical`, `severity_filter_high`, `severity_filter_medium`, `severity_filter_low`, `risk_score_threshold`, `cwe_ids`, `cve_ids`, `rule_ids`, `snyk_code_enabled`, `snyk_oss_enabled`, `snyk_iac_enabled`, `snyk_secrets_enabled`, `scan_automatic`, `scan_net_new`, `issue_view_open_issues`, `issue_view_ignored_issues`, `reference_folder`, `reference_branch`, `additional_parameters`, `cli_additional_oss_parameters`, `additional_environment`, `base_branch`, `local_branches`, `preferred_org`, `auto_determined_org`, `org_set_by_user`, `scan_command_config`, `sast_settings`, `ambient_canary_autonomy`
+
+> **`llm_provider`, `llm_base_url`, `llm_model`, and `ambient_canary_autonomy`:** Ambient Canary uses these keys, so they stay registered and settable (config file, environment variables, LSP `didChangeConfiguration`, LDX-sync). Ambient Canary supplies them from its own settings. The IDE HTML configuration dialog does not render them.
 
 > **`additional_parameters` / `additional_environment` at Project Defaults (global fallback):** These two folder-scope settings are also writable at `user:global` from the Project Defaults tab of the HTML settings dialog. The LS stores: params as `cli_additional_oss_parameters` (`[]string`) at `UserGlobalKey` via `SetGlobalDeferredFolderScope`; env as a raw string at `UserGlobalKey(additional_environment)` via `SetGlobalUser` (also applied to the process via `os.Setenv`). At scan time the resolver falls back to `user:global` for folders without a folder-level override, so Project Defaults values apply to all projects by default. Per-project additional_parameters are **appended**; per-project additional_environment entries **override** Project Defaults values on key conflict (project wins). These settings are intentionally **not LDX-Sync routed** (security requirement: IDE settings flow only, see `ldx_sync_adapter.go`).
 
@@ -374,6 +377,17 @@ The LDX-Sync API response contains a `FolderSettings` map keyed by **normalized*
 Since the client reads raw git remote URLs from the local `.git/config` (e.g., `git@github.com:org/repo.git`), the LS uses `github.com/snyk/go-application-framework/pkg/utils/git.NormalizeGitURL` when resolving folder settings: `ExtractFolderSettings` normalizes both each map key from the API and the folder's remote URL so SSH, HTTPS, mixed-case, and credentialed URLs resolve consistently with the backend.
 
 See also: [configuration-precedence-folder.mmd](diagrams/configuration-precedence-folder.mmd) (folder-scope precedence).
+
+---
+
+## Remote Repository URL Override
+
+`ignore create` needs a repository URL to key the ignore on. For a folder that is not a Git repository, or whose Git remote should not be used, set `--remote-repo-url=<url>` in Additional Parameters. The override is read from:
+
+- **Folder scope**: `additional_parameters` (IntelliJ stores Additional Parameters per folder).
+- **Global scope**: `cli_additional_oss_parameters` (VS Code sends one global string).
+
+If both are set, the folder value wins. The override takes precedence over the repository's Git remote. The override applies to Snyk Code and Snyk Secrets scans and to `ignore create`. When neither the override nor a Git remote is available, Create ignore is disabled in the issue details.
 
 ---
 

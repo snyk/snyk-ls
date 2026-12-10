@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
+	"github.com/snyk/go-application-framework/pkg/local_workflows/ignore_workflow"
 	"github.com/snyk/go-application-framework/pkg/workflow"
 
 	"github.com/snyk/snyk-ls/application/config"
@@ -36,6 +37,7 @@ import (
 	"github.com/snyk/snyk-ls/infrastructure/code"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/infrastructure/snyk_api"
+	"github.com/snyk/snyk-ls/internal/folderconfig"
 	"github.com/snyk/snyk-ls/internal/observability/error_reporting"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
 	"github.com/snyk/snyk-ls/internal/product"
@@ -78,11 +80,21 @@ type bddSteps struct {
 
 	savedLlmProvider    string
 	savedLlmModel       string
+	savedLlmBaseUrl     string
 	fixCapturedProvider string
 	fixCapturedModel    string
 	fixCapturedIssueIDs string
 	fixRan              bool
 	fixCommandErr       error
+
+	ignoreCapturedRemoteRepoUrl string
+	ignoreCapturedFindingId     string
+	scannedFindingId            string
+	scannedIssueID              string
+	ignoreCommandErr            error
+
+	issueDetailsHtml string
+	issueDetailsErr  error
 }
 
 func newBDDSteps(t *testing.T) *bddSteps {
@@ -189,17 +201,14 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	sc.When(`^a developer reopens the Snyk configuration dialog without ever choosing an LLM provider$`, func(ctx context.Context) error {
 		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperReopensTheConfigurationDialog(ctx) })
 	})
-	sc.Then(`^the configuration dialog shows "([^"]*)" as the selected LLM provider$`, func(provider string) error {
-		return s.runOnScenarioGoroutine(func() error { return s.theDialogShowsTheSelectedLlmProvider(provider) })
+	sc.Then(`^the configuration dialog does not render Ambient Canary or LLM settings$`, func() error {
+		return s.runOnScenarioGoroutine(s.theDialogDoesNotRenderAmbientCanaryOrLlmSettings)
 	})
-	sc.Then(`^the configuration dialog shows "([^"]*)" as the custom (?:API endpoint|LLM provider's API endpoint)$`, func(endpoint string) error {
-		return s.runOnScenarioGoroutine(func() error { return s.theDialogShowsTheCustomApiEndpoint(endpoint) })
+	sc.Then(`^the language server has persisted the chosen LLM provider and (model|endpoint)$`, func(field string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theLanguageServerHasPersistedTheChosenLlmProviderAnd(field) })
 	})
-	sc.Then(`^the configuration dialog shows "([^"]*)" as the selected LLM model$`, func(model string) error {
-		return s.runOnScenarioGoroutine(func() error { return s.theDialogShowsTheSelectedLlmModel(model) })
-	})
-	sc.Then(`^the configuration dialog shows no LLM provider selected$`, func() error {
-		return s.runOnScenarioGoroutine(s.theDialogShowsNoLlmProviderSelected)
+	sc.Then(`^the language server has no persisted LLM provider$`, func() error {
+		return s.runOnScenarioGoroutine(s.theLanguageServerHasNoPersistedLlmProvider)
 	})
 	sc.Then(`^the configuration dialog contains no field for an LLM API key$`, func() error {
 		return s.runOnScenarioGoroutine(s.theDialogContainsNoLlmApiKeyField)
@@ -209,6 +218,45 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	})
 	sc.Then(`^the fix runs with the developer's chosen LLM provider and model$`, func() error {
 		return s.runOnScenarioGoroutine(s.theFixRunsWithTheChosenProviderAndModel)
+	})
+	sc.Given(`^a folder that is not a Git repository$`, func() error {
+		return s.runOnScenarioGoroutine(s.aFolderThatIsNotAGitRepository)
+	})
+	sc.Given(`^a folder that is a Git repository with a remote$`, func() error {
+		return s.runOnScenarioGoroutine(s.aFolderThatIsAGitRepositoryWithARemote)
+	})
+	sc.Step(`^the developer sets "([^"]*)" as a global additional parameter$`, func(ctx context.Context, param string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperSetsAGlobalAdditionalParameter(ctx, param) })
+	})
+	sc.Given(`^the developer sets "([^"]*)" as the folder's additional parameter$`, func(ctx context.Context, param string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperSetsTheFoldersAdditionalParameter(ctx, param) })
+	})
+	sc.When(`^the developer saves a file with a security issue$`, func(ctx context.Context) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperSavesAFileWithASecurityIssue(ctx) })
+	})
+	sc.When(`^the developer creates an ignore for that issue$`, func(ctx context.Context) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperCreatesAnIgnoreForThatIssue(ctx) })
+	})
+	sc.Then(`^the ignore is filed for repository "([^"]*)"$`, func(repoUrl string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theIgnoreIsFiledForRepository(repoUrl) })
+	})
+	sc.Then(`^the ignore is filed against the finding the scan produced$`, func() error {
+		return s.runOnScenarioGoroutine(s.theIgnoreIsFiledAgainstTheFindingTheScanProduced)
+	})
+	sc.Then(`^the issue shows as ignored$`, func(ctx context.Context) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theIssueShowsAsIgnored(ctx) })
+	})
+	sc.Then(`^no error notification is shown to the developer$`, func() error {
+		return s.runOnScenarioGoroutine(s.noErrorNotificationIsShownToTheDeveloper)
+	})
+	sc.Then(`^the issue details offer an enabled "Create ignore" button$`, func() error {
+		return s.runOnScenarioGoroutine(s.theIssueDetailsOfferAnEnabledCreateIgnoreButton)
+	})
+	sc.When(`^the developer opens the issue details$`, func(ctx context.Context) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theDeveloperOpensTheIssueDetails(ctx) })
+	})
+	sc.Then(`^the issue details offer a disabled "Create ignore" button with an explanation to add a Git remote or set --remote-repo-url, then rescan$`, func() error {
+		return s.runOnScenarioGoroutine(s.theIssueDetailsOfferADisabledCreateIgnoreButtonWithExplanation)
 	})
 	sc.Given(`^the developer saves a file that still has only the known issue$`, func() error {
 		return s.runOnScenarioGoroutine(s.developerSavesFileWithOnlyKnownIssue)
@@ -463,6 +511,8 @@ func (s *bddSteps) aDeveloperSavesTheLlmProviderAndEndpoint(ctx context.Context,
 	if _, err := s.loc.Client.Call(ctx, "workspace/didChangeConfiguration", params); err != nil {
 		return fmt.Errorf("workspace/didChangeConfiguration call failed: %w", err)
 	}
+	s.savedLlmProvider = provider
+	s.savedLlmBaseUrl = endpoint
 	return nil
 }
 
@@ -514,53 +564,56 @@ func (s *bddSteps) theDeveloperReopensTheConfigurationDialog(ctx context.Context
 	return nil
 }
 
-func (s *bddSteps) theDialogShowsTheSelectedLlmProvider(provider string) error {
-	needle := `id="llm_provider"`
-	idx := strings.Index(s.dialogHTML, needle)
-	if idx == -1 {
-		return fmt.Errorf("expected an llm_provider field in the configuration dialog HTML")
+// theDialogDoesNotRenderAmbientCanaryOrLlmSettings checks the IDE HTML
+// settings page. Ambient Canary still reads these settings and supplies
+// them itself; this page does not render the controls.
+func (s *bddSteps) theDialogDoesNotRenderAmbientCanaryOrLlmSettings() error {
+	forbidden := []string{
+		"ambient_canary_autonomy",
+		"Ambient Canary autonomy",
+		"<h2>Autonomous remediation</h2>",
+		`id="llm_provider"`,
+		`id="llm_model"`,
+		`id="llm_base_url"`,
 	}
-	// The selected <option> for the chosen provider must carry "selected" within
-	// the llm_provider <select> element.
-	selectEnd := strings.Index(s.dialogHTML[idx:], "</select>")
-	if selectEnd == -1 {
-		return fmt.Errorf("expected a closing </select> for the llm_provider field")
-	}
-	selectHTML := s.dialogHTML[idx : idx+selectEnd]
-	optionNeedle := fmt.Sprintf(`value="%s" selected`, provider)
-	if !strings.Contains(selectHTML, optionNeedle) {
-		return fmt.Errorf("expected provider %q to be selected in the llm_provider field, got: %s", provider, selectHTML)
-	}
-	return nil
-}
-
-func (s *bddSteps) theDialogShowsTheCustomApiEndpoint(endpoint string) error {
-	if !strings.Contains(s.dialogHTML, endpoint) {
-		return fmt.Errorf("expected custom API endpoint %q to be shown in the configuration dialog HTML", endpoint)
+	for _, needle := range forbidden {
+		if strings.Contains(s.dialogHTML, needle) {
+			return fmt.Errorf("configuration dialog must not render %q", needle)
+		}
 	}
 	return nil
 }
 
-func (s *bddSteps) theDialogShowsTheSelectedLlmModel(model string) error {
-	if !strings.Contains(s.dialogHTML, model) {
-		return fmt.Errorf("expected model %q to be shown in the configuration dialog HTML", model)
+// theLanguageServerHasPersistedTheChosenLlmProviderAnd reads the persisted
+// LLM settings back from configuration after a
+// workspace/didChangeConfiguration save.
+func (s *bddSteps) theLanguageServerHasPersistedTheChosenLlmProviderAnd(field string) error {
+	conf := s.engine.GetConfiguration()
+	gotProvider := types.GetGlobalString(conf, types.SettingLlmProvider)
+	if gotProvider != s.savedLlmProvider {
+		return fmt.Errorf("expected persisted LLM provider %q, got %q", s.savedLlmProvider, gotProvider)
+	}
+	switch field {
+	case "model":
+		gotModel := types.GetGlobalString(conf, types.SettingLlmModel)
+		if gotModel != s.savedLlmModel {
+			return fmt.Errorf("expected persisted LLM model %q, got %q", s.savedLlmModel, gotModel)
+		}
+	case "endpoint":
+		gotEndpoint := types.GetGlobalString(conf, types.SettingLlmBaseUrl)
+		if gotEndpoint != s.savedLlmBaseUrl {
+			return fmt.Errorf("expected persisted LLM endpoint %q, got %q", s.savedLlmBaseUrl, gotEndpoint)
+		}
+	default:
+		return fmt.Errorf("unknown persisted LLM field %q", field)
 	}
 	return nil
 }
 
-func (s *bddSteps) theDialogShowsNoLlmProviderSelected() error {
-	needle := `id="llm_provider"`
-	idx := strings.Index(s.dialogHTML, needle)
-	if idx == -1 {
-		return fmt.Errorf("expected an llm_provider field in the configuration dialog HTML")
-	}
-	selectEnd := strings.Index(s.dialogHTML[idx:], "</select>")
-	if selectEnd == -1 {
-		return fmt.Errorf("expected a closing </select> for the llm_provider field")
-	}
-	selectHTML := s.dialogHTML[idx : idx+selectEnd]
-	if !strings.Contains(selectHTML, "selected") {
-		return fmt.Errorf("expected an option to be selected in the llm_provider field")
+func (s *bddSteps) theLanguageServerHasNoPersistedLlmProvider() error {
+	gotProvider := types.GetGlobalString(s.engine.GetConfiguration(), types.SettingLlmProvider)
+	if gotProvider != "" {
+		return fmt.Errorf("expected no persisted LLM provider, got %q", gotProvider)
 	}
 	return nil
 }
@@ -1151,6 +1204,280 @@ func (s *bddSteps) theFixRunsWithTheChosenProviderAndModel() error {
 	}
 	if s.fixCapturedModel != s.savedLlmModel {
 		return fmt.Errorf("expected the fix workflow to receive model %q, got %q", s.savedLlmModel, s.fixCapturedModel)
+	}
+	return nil
+}
+
+// aFolderThatIsNotAGitRepository strips the .git directory from the security-issue fixture,
+// so only a --remote-repo-url override, not a Git remote, can resolve a repository URL.
+func (s *bddSteps) aFolderThatIsNotAGitRepository() error {
+	return s.addSecurityIssueFolder(false)
+}
+
+// aFolderThatIsAGitRepositoryWithARemote keeps the fixture's Git repository and its remote.
+func (s *bddSteps) aFolderThatIsAGitRepositoryWithARemote() error {
+	return s.addSecurityIssueFolder(true)
+}
+
+func (s *bddSteps) addSecurityIssueFolder(keepGit bool) error {
+	filePath, fileDir := code.TempWorkdirWithIssues(s.scenarioT)
+	if !keepGit {
+		if err := os.RemoveAll(filepath.Join(string(fileDir), ".git")); err != nil {
+			return fmt.Errorf("failed to remove .git from fixture folder: %w", err)
+		}
+	}
+	s.deltaFilePath = filePath
+	s.deltaFileDir = fileDir
+	s.folderPath = fileDir
+	s.scanStateAggregator.Init([]types.FilePath{fileDir})
+	addFolderToWorkspace(s.scenarioT, s.engine, s.deps, fileDir)
+	return nil
+}
+
+// theDeveloperSetsAGlobalAdditionalParameter mirrors VS Code's storage shape: Additional
+// Parameters is sent as one global string, which applyCliConfig files under
+// SettingCliAdditionalOssParameters.
+func (s *bddSteps) theDeveloperSetsAGlobalAdditionalParameter(ctx context.Context, param string) error {
+	params := types.DidChangeConfigurationParams{
+		Settings: types.LspConfigurationParam{
+			Settings: map[string]*types.ConfigSetting{
+				types.SettingAdditionalParameters: {Value: param, Changed: true},
+			},
+		},
+	}
+	if _, err := s.loc.Client.Call(ctx, "workspace/didChangeConfiguration", params); err != nil {
+		return fmt.Errorf("didChangeConfiguration call failed: %w", err)
+	}
+	return nil
+}
+
+// theDeveloperSetsTheFoldersAdditionalParameter mirrors IntelliJ's storage shape:
+// Additional Parameters is sent per folder.
+func (s *bddSteps) theDeveloperSetsTheFoldersAdditionalParameter(ctx context.Context, param string) error {
+	params := types.DidChangeConfigurationParams{
+		Settings: types.LspConfigurationParam{
+			FolderConfigs: []types.LspFolderConfig{
+				{
+					FolderPath: s.folderPath,
+					Settings: map[string]*types.ConfigSetting{
+						types.SettingAdditionalParameters: {Value: []string{param}, Changed: true},
+					},
+				},
+			},
+		},
+	}
+	if _, err := s.loc.Client.Call(ctx, "workspace/didChangeConfiguration", params); err != nil {
+		return fmt.Errorf("didChangeConfiguration call failed: %w", err)
+	}
+	return nil
+}
+
+func (s *bddSteps) theDeveloperSavesAFileWithASecurityIssue(ctx context.Context) error {
+	didSaveParams := sglsp.DidSaveTextDocumentParams{
+		TextDocument: sglsp.TextDocumentIdentifier{URI: uri.PathToUri(s.deltaFilePath)},
+	}
+	if _, err := s.loc.Client.Call(ctx, textDocumentDidSaveOperation, didSaveParams); err != nil {
+		return fmt.Errorf("didSave call failed: %w", err)
+	}
+	diagnostics, found := s.awaitPublishedDiagnostics(s.deltaFilePath)
+	if !found || len(diagnostics) == 0 {
+		return fmt.Errorf("expected the scan to publish diagnostics for %s, got none", s.deltaFilePath)
+	}
+	// Diagnostic.Data.Id carries the same occurrence-unique key the workspace's
+	// IssueProvider looks issues up by - see theDeveloperAsksSnykToFixTheIssueWithAi.
+	issueID := diagnostics[0].Data.Id
+	if issueID == "" {
+		return fmt.Errorf("expected the scanned issue's diagnostic to carry a non-empty id, got none")
+	}
+
+	// The wire-level Diagnostic.Data.FindingId is a composite built from the issue's raw
+	// finding id plus location - the ignore workflow is keyed on the raw id, so that is what
+	// must be compared against what the ignore workflow actually receives.
+	realWorkspace := config.GetWorkspace(s.engine.GetConfiguration())
+	issueProvider, ok := realWorkspace.(snyk.IssueProvider)
+	if !ok {
+		return fmt.Errorf("workspace does not implement snyk.IssueProvider")
+	}
+	scannedIssue := issueProvider.Issue(issueID)
+	if scannedIssue == nil {
+		return fmt.Errorf("expected to find issue %q in the workspace", issueID)
+	}
+	s.scannedFindingId = scannedIssue.GetFindingId()
+
+	// Once the issue is ignored the footer disappears, so the button state must be captured before.
+	s.enableConsistentIgnoresForFolder()
+	s.scenarioT.Cleanup(code.ResetHTMLRenderer)
+	s.issueDetailsHtml, s.issueDetailsErr = s.fetchIssueDescriptionHtml(ctx, issueID)
+	s.scannedIssueID = issueID
+	return nil
+}
+
+// theDeveloperCreatesAnIgnoreForThatIssue files the ignore the way an editor's "ignore"
+// action does. The real ignore-create workflow is replaced with a fake that captures its
+// --remote-repo-url, the same way theDeveloperAsksSnykToFixAFolder substitutes the
+// external "fix" workflow, so the scenario stays network-free.
+func (s *bddSteps) theDeveloperCreatesAnIgnoreForThatIssue(ctx context.Context) error {
+	issueID := s.scannedIssueID
+	flagset := workflow.ConfigurationOptionsFromFlagset(pflag.NewFlagSet("", pflag.ContinueOnError))
+	callback := func(invocation workflow.InvocationContext, _ []workflow.Data) ([]workflow.Data, error) {
+		s.ignoreCapturedRemoteRepoUrl = invocation.GetConfiguration().GetString(ignore_workflow.RemoteRepoUrlKey)
+		s.ignoreCapturedFindingId = invocation.GetConfiguration().GetString(ignore_workflow.FindingsIdKey)
+		payload := []byte(`{"status":"accepted"}`)
+		return []workflow.Data{workflow.NewData(workflow.NewTypeIdentifier(ignore_workflow.WORKFLOWID_IGNORE_CREATE, "test"), "json", payload)}, nil
+	}
+	// EngineImpl.Register has no duplicate-registration guard - it always overwrites the
+	// existing entry - so registering this fake unconditionally replaces the real ignore
+	// workflow testutil.UnitTestWithEngine already registered.
+	if _, err := s.engine.Register(ignore_workflow.WORKFLOWID_IGNORE_CREATE, flagset, callback); err != nil {
+		return fmt.Errorf("failed to register test ignore workflow: %w", err)
+	}
+
+	s.jsonRPCRecorder.ClearNotifications()
+	_, callErr := s.loc.Client.Call(ctx, "workspace/executeCommand", sglsp.ExecuteCommandParams{
+		Command:   types.SubmitIgnoreRequest,
+		Arguments: []any{"create", issueID, "wont_fix", "test reason", "2099-01-01"},
+	})
+	s.ignoreCommandErr = callErr
+	return nil
+}
+
+func (s *bddSteps) theIgnoreIsFiledForRepository(repoUrl string) error {
+	if s.ignoreCommandErr != nil {
+		return fmt.Errorf("snyk.submitIgnoreRequest call failed: %w", s.ignoreCommandErr)
+	}
+	if s.ignoreCapturedRemoteRepoUrl != repoUrl {
+		return fmt.Errorf("expected the ignore workflow to receive repository URL %q, got %q", repoUrl, s.ignoreCapturedRemoteRepoUrl)
+	}
+	return nil
+}
+
+func (s *bddSteps) theIgnoreIsFiledAgainstTheFindingTheScanProduced() error {
+	if s.ignoreCommandErr != nil {
+		return fmt.Errorf("snyk.submitIgnoreRequest call failed: %w", s.ignoreCommandErr)
+	}
+	if s.scannedFindingId == "" {
+		return fmt.Errorf("expected the scanned issue to carry a non-empty finding id")
+	}
+	if s.ignoreCapturedFindingId != s.scannedFindingId {
+		return fmt.Errorf("expected the ignore workflow to receive finding id %q, got %q", s.scannedFindingId, s.ignoreCapturedFindingId)
+	}
+	return nil
+}
+
+func (s *bddSteps) theIssueShowsAsIgnored(ctx context.Context) error {
+	rsp, err := s.loc.Client.Call(ctx, "textDocument/diagnostic", types.DocumentDiagnosticParams{
+		TextDocument: sglsp.TextDocumentIdentifier{URI: uri.PathToUri(s.deltaFilePath)},
+	})
+	if err != nil {
+		return fmt.Errorf("textDocument/diagnostic call failed: %w", err)
+	}
+	var report types.RelatedFullDocumentDiagnosticReport
+	if err := rsp.UnmarshalResult(&report); err != nil {
+		return fmt.Errorf("unmarshalling textDocument/diagnostic result failed: %w", err)
+	}
+	if len(report.Items) == 0 {
+		return fmt.Errorf("expected diagnostics for %s, got none", s.deltaFilePath)
+	}
+	for _, diagnostic := range report.Items {
+		if diagnostic.Data.IsIgnored {
+			return nil
+		}
+	}
+	return fmt.Errorf("expected the issue to show as ignored, none of the %d diagnostics for %s were", len(report.Items), s.deltaFilePath)
+}
+
+func (s *bddSteps) noErrorNotificationIsShownToTheDeveloper() error {
+	notifications := s.jsonRPCRecorder.FindNotificationsByMethod("window/showMessage")
+	if len(notifications) > 0 {
+		return fmt.Errorf("expected no window/showMessage notification, got %d", len(notifications))
+	}
+	return nil
+}
+
+// enableConsistentIgnoresForFolder writes the Snyk Code Consistent Ignores flag directly
+// into the folder's feature-flag config cache, the value PopulateFolderConfig would
+// otherwise set from a live API fetch. The BDD harness wires the real, network-backed
+// featureflag.Service into the command service (aRunningLanguageServer), so scenarios
+// need this deterministic path to render the CCI-gated ignore button at all.
+func (s *bddSteps) enableConsistentIgnoresForFolder() {
+	folderConfig := config.GetFolderConfigFromEngine(s.engine, s.deps.ConfigResolver, s.deltaFileDir, s.engine.GetLogger())
+	folderConfig.SetFeatureFlag(featureflag.SnykCodeConsistentIgnores, true)
+	// Consistent ignores mode filters issues by the "show ignored issues" view option,
+	// which defaults to off - without this, a later textDocument/diagnostic pull for an
+	// issue that was just ignored would come back empty.
+	types.SetUserFolder(s.engine.GetConfiguration(), s.deltaFileDir, types.SettingIssueViewIgnoredIssues, true)
+}
+
+// fetchIssueDescriptionHtml fetches the rendered issue details the way an editor's details
+// view does, via the same workspace/executeCommand call server_smoke_test.go's
+// fetchIssueDescriptionHtml uses.
+func (s *bddSteps) fetchIssueDescriptionHtml(ctx context.Context, issueID string) (string, error) {
+	rsp, err := s.loc.Client.Call(ctx, "workspace/executeCommand", sglsp.ExecuteCommandParams{
+		Command:   types.GenerateIssueDescriptionCommand,
+		Arguments: []any{issueID},
+	})
+	if err != nil {
+		return "", err
+	}
+	var htmlContent string
+	if err := rsp.UnmarshalResult(&htmlContent); err != nil {
+		return "", err
+	}
+	return htmlContent, nil
+}
+
+const createIgnoreDisabledButtonMarkup = `id="ignore-create" class="ignore-button secondary" disabled`
+
+func (s *bddSteps) theIssueDetailsOfferAnEnabledCreateIgnoreButton() error {
+	if s.issueDetailsErr != nil {
+		return fmt.Errorf("generateIssueDescription call failed: %w", s.issueDetailsErr)
+	}
+	if !strings.Contains(s.issueDetailsHtml, `id="ignore-create"`) {
+		return fmt.Errorf("expected an ignore-create button in the issue details, found none")
+	}
+	if strings.Contains(s.issueDetailsHtml, createIgnoreDisabledButtonMarkup) {
+		return fmt.Errorf("expected the Create ignore button to be enabled")
+	}
+	return nil
+}
+
+// theDeveloperOpensTheIssueDetails saves the fixture file - aFolderThatIsNotAGitRepository
+// already added the folder - and fetches the Code panel's rendered issue details the way
+// an editor's details view does, without creating an ignore.
+func (s *bddSteps) theDeveloperOpensTheIssueDetails(ctx context.Context) error {
+	didSaveParams := sglsp.DidSaveTextDocumentParams{
+		TextDocument: sglsp.TextDocumentIdentifier{URI: uri.PathToUri(s.deltaFilePath)},
+	}
+	if _, err := s.loc.Client.Call(ctx, textDocumentDidSaveOperation, didSaveParams); err != nil {
+		return fmt.Errorf("didSave call failed: %w", err)
+	}
+	diagnostics, found := s.awaitPublishedDiagnostics(s.deltaFilePath)
+	if !found || len(diagnostics) == 0 {
+		return fmt.Errorf("expected the scan to publish diagnostics for %s, got none", s.deltaFilePath)
+	}
+	issueID := diagnostics[0].Data.Id
+	if issueID == "" {
+		return fmt.Errorf("expected the scanned issue's diagnostic to carry a non-empty id, got none")
+	}
+
+	s.enableConsistentIgnoresForFolder()
+	s.scenarioT.Cleanup(code.ResetHTMLRenderer)
+	s.issueDetailsHtml, s.issueDetailsErr = s.fetchIssueDescriptionHtml(ctx, issueID)
+	return nil
+}
+
+func (s *bddSteps) theIssueDetailsOfferADisabledCreateIgnoreButtonWithExplanation() error {
+	if s.issueDetailsErr != nil {
+		return fmt.Errorf("generateIssueDescription call failed: %w", s.issueDetailsErr)
+	}
+	if !strings.Contains(s.issueDetailsHtml, `id="ignore-create"`) {
+		return fmt.Errorf("expected an ignore-create button in the issue details, found none")
+	}
+	if !strings.Contains(s.issueDetailsHtml, createIgnoreDisabledButtonMarkup) {
+		return fmt.Errorf("expected the Create ignore button to be disabled")
+	}
+	if !strings.Contains(s.issueDetailsHtml, folderconfig.RepoUrlUnavailableRemedy) {
+		return fmt.Errorf("expected the issue details to explain: %q", folderconfig.RepoUrlUnavailableRemedy)
 	}
 	return nil
 }
