@@ -227,17 +227,20 @@ func folderConfigKeys(conf configuration.Configuration, folderPath string) []fol
 	return keys
 }
 
+const (
+	userFolderPrefix = configresolver.PrefixUser + ":" + configresolver.PrefixFolder + ":"
+	folderPrefix     = configresolver.PrefixFolder + ":"
+	remotePrefix     = configresolver.PrefixRemote + ":"
+)
+
 func cutFolderFamily(key string) (family, rest string, ok bool) {
-	userFolder := configresolver.PrefixUser + ":" + configresolver.PrefixFolder + ":"
-	if rest, ok = strings.CutPrefix(key, userFolder); ok {
-		return userFolder, rest, true
+	if rest, ok = strings.CutPrefix(key, userFolderPrefix); ok {
+		return userFolderPrefix, rest, true
 	}
-	folder := configresolver.PrefixFolder + ":"
-	if rest, ok = strings.CutPrefix(key, folder); ok {
-		return folder, rest, true
+	if rest, ok = strings.CutPrefix(key, folderPrefix); ok {
+		return folderPrefix, rest, true
 	}
-	remote := configresolver.PrefixRemote + ":"
-	afterRemote, ok := strings.CutPrefix(key, remote)
+	afterRemote, ok := strings.CutPrefix(key, remotePrefix)
 	if !ok {
 		return "", "", false
 	}
@@ -245,9 +248,8 @@ func cutFolderFamily(key string) (family, rest string, ok bool) {
 	if !ok {
 		return "", "", false
 	}
-	remoteFolder := configresolver.PrefixFolder + ":"
-	if rest, ok = strings.CutPrefix(afterOrg, remoteFolder); ok {
-		return remote + org + ":" + remoteFolder, rest, true
+	if rest, ok = strings.CutPrefix(afterOrg, folderPrefix); ok {
+		return remotePrefix + org + ":" + folderPrefix, rest, true
 	}
 	return "", "", false
 }
