@@ -22,6 +22,10 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/uuid"
+	"github.com/rs/zerolog"
+
+	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/domain/snyk"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/infrastructure/utils"
@@ -48,6 +52,13 @@ type FolderData struct {
 	// line: when Agent Fix is off we hide the line entirely rather than surface a
 	// fix the user cannot action.
 	AgentFixEnabled bool
+	// Organization is the effective Snyk organization for this folder (from folder
+	// config). Used in org-disabled product tooltips so support cases can see which
+	// org the plugin resolved.
+	Organization string
+	// OrganizationSetByUser is true when the folder's org was chosen in settings
+	// rather than auto-selected.
+	OrganizationSetByUser bool
 }
 
 // fileIconProvider is satisfied by issue data types that can supply a file-node icon
@@ -62,6 +73,7 @@ const maxAutoExpandIssues = 50
 
 // TreeBuilder constructs a TreeViewData hierarchy from workspace folder data.
 type TreeBuilder struct {
+	logger            *zerolog.Logger
 	expandState       *ExpandState
 	totalIssues       int // set during BuildTreeFromFolderData for auto-expand decisions
 	productScanStates map[types.FilePath]map[product.Product]bool
@@ -69,14 +81,14 @@ type TreeBuilder struct {
 	pendingAutoExpand map[string]bool // deferred auto-expand writes applied after build
 }
 
-// NewTreeBuilder creates a new TreeBuilder with the given expand state.
+// NewTreeBuilder creates a new TreeBuilder with the given logger and expand state.
 // If expandState is nil, default expand behavior is used (folder/product expanded, file collapsed).
-func NewTreeBuilder(expandState ...*ExpandState) *TreeBuilder {
+func NewTreeBuilder(logger *zerolog.Logger, expandState ...*ExpandState) *TreeBuilder {
 	var es *ExpandState
 	if len(expandState) > 0 && expandState[0] != nil {
 		es = expandState[0]
 	}
-	return &TreeBuilder{expandState: es}
+	return &TreeBuilder{logger: logger, expandState: es}
 }
 
 // SetProductScanStates sets the per-(folder, product) scan-in-progress state.
@@ -136,6 +148,9 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		if cfg != nil {
 			fd.ConsistentIgnoresEnabled = cfg.GetFeatureFlag(featureflag.SnykCodeConsistentIgnores)
 			if conf := cfg.Conf(); conf != nil {
+				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, b.logger)
+				fd.OrganizationSetByUser = types.ReadFolderConfigSnapshot(conf, cfg.FolderPath).OrgSetByUser
+
 				// Agent Fix is gated per-folder here (each folder's Code node reflects its
 				// own SAST settings). This intentionally differs from the summary panel,
 				// which is workspace-wide and uses any-folder enablement
@@ -386,7 +401,7 @@ func (b *TreeBuilder) buildProductNodes(fd FolderData) []TreeNode {
 		if !enabled {
 			tooltip = productSettingsDisabledTooltip(p)
 		} else if scanError != "" {
-			tooltip = productDisabledTooltip(p, scanError)
+			tooltip = productDisabledTooltip(p, scanError, fd.Organization, fd.OrganizationSetByUser)
 		} else if scanRegistered && !scanning && totalIssues == 0 {
 			// Surfaces the ✅ tick's meaning on hover; the child node carries any
 			// filter-aware detail.
@@ -967,14 +982,29 @@ func productSettingsDisabledTooltip(p product.Product) string {
 // scan error. The wording is tailored to *why* it didn't run so the user knows
 // whether they can act on it:
 //   - org/entitlement disablement ("…not enabled for this organization") is not
-//     self-serve, so the copy points the user at their org admin.
+//     self-serve, so the copy points the user at their org admin. When the
+//     resolved Organization is known, the tooltip names it and whether it was
+//     auto-selected or chosen in settings.
 //   - folder-level disablement is a plugin-settings choice (folder config), so it
 //     reuses the same settings message as the product toggle being off.
 //   - anything else is a genuine scan failure the user can inspect via the
 //     click-to-open error overlay.
-func productDisabledTooltip(p product.Product, scanError string) string {
+func productDisabledTooltip(p product.Product, scanError string, organization string, organizationSetByUser bool) string {
 	switch scanError {
 	case utils.ErrSnykCodeNotEnabled, utils.ErrSnykSecretsNotEnabled:
+		if organization != "" {
+			if _, err := uuid.Parse(organization); err == nil {
+				organization = "ID " + organization
+			}
+			source := "auto-selected"
+			if organizationSetByUser {
+				source = "chosen in settings"
+			}
+			return fmt.Sprintf(
+				"%s is disabled for your Snyk organization (%s, %s). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+				productDisplayName(p), organization, source,
+			)
+		}
 		return fmt.Sprintf("%s is disabled for your Snyk organization. Contact your org admin if you expected it to be available.", productDisplayName(p))
 	case utils.ErrSnykCodeNotEnabledForFolder, utils.ErrSnykSecretsNotEnabledForFolder,
 		utils.ErrSnykIacNotEnabledForFolder, utils.ErrSnykOssNotEnabledForFolder:
