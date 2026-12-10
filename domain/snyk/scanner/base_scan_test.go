@@ -518,46 +518,73 @@ func TestScanBaseBranch_ReferenceFolder_InheritsFeatureFlagsAndLockedRemoteSetti
 }
 
 func TestScan_BaseBranchCheckout_InheritsFolderConfigAndClearsItOnCleanup(t *testing.T) {
-	engine, tokenService := testutil.UnitTestWithEngine(t)
-	ctrl := gomock.NewController(t)
-	conf := engine.GetConfiguration()
-	storageFile := useStorageFile(t, conf)
-
-	dir := t.TempDir()
-	testsupport.InitTestGitRepo(t, dir)
-	folderConfig := &types.FolderConfig{FolderPath: types.FilePath(dir)}
-	seedWorkspaceFolderForReferenceScan(t, engine, folderConfig, syncFolderOpts{BaseBranch: "main"})
-
-	var checkoutPath types.FilePath
-	mockScanner := mock_types.NewMockProductScanner(ctrl)
-	mockScanner.EXPECT().Product().Return(product.ProductOpenSource).AnyTimes()
-	mockScanner.EXPECT().IsEnabledForFolder(gomock.Any()).Return(true).AnyTimes()
-	mockScanner.EXPECT().Scan(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, path types.FilePath) ([]types.Issue, error) {
-		if path == folderConfig.FolderPath {
-			return []types.Issue{}, nil
-		}
-		cfg, ok := ctx2.FolderConfigFromContext(ctx)
-		require.True(t, ok)
-		checkoutPath = cfg.FolderPath
-		assertInheritsWorkspaceFolderConfig(t, folderConfig, cfg)
-		return []types.Issue{}, nil
-	}).Times(2)
-	sc, _ := setupScanner(t, engine, tokenService, mockScanner)
-
-	sc.Scan(ctx2.NewContextWithFolderConfig(t.Context(), folderConfig), folderConfig.FolderPath, types.NoopResultProcessor, nil)
-
-	require.NotEmpty(t, checkoutPath, "the reference scan ran on the base branch checkout")
-	checkoutKeys := folderKeys(conf, checkoutPath)
-	assert.NotEmpty(t, checkoutKeys, "the reference scan wrote folder config under the checkout path")
-	for key := range checkoutKeys {
-		assert.Nil(t, conf.Get(key), key)
-		assert.False(t, conf.IsSet(key), key)
+	tests := []struct {
+		name      string
+		subfolder string
+	}{
+		{name: "workspace folder is the repo root"},
+		{name: "workspace folder is a subfolder of the repo", subfolder: "subproject"},
 	}
-	fp := strings.ToLower(string(types.PathKey(checkoutPath)))
-	stored, err := os.ReadFile(storageFile)
-	require.NoError(t, err)
-	assert.NotContains(t, strings.ToLower(string(stored)), fp)
-	assert.True(t, folderConfig.GetFeatureFlag("enableUvCLI"), "cleanup leaves the workspace folder alone")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, tokenService := testutil.UnitTestWithEngine(t)
+			ctrl := gomock.NewController(t)
+			conf := engine.GetConfiguration()
+			storageFile := useStorageFile(t, conf)
+
+			dir := t.TempDir()
+			testsupport.InitTestGitRepo(t, dir)
+			workspacePath := dir
+			if tc.subfolder != "" {
+				workspacePath = filepath.Join(dir, tc.subfolder)
+				commitSubfolder(t, dir, tc.subfolder)
+			}
+			folderConfig := &types.FolderConfig{FolderPath: types.FilePath(workspacePath)}
+			seedWorkspaceFolderForReferenceScan(t, engine, folderConfig, syncFolderOpts{BaseBranch: "main"})
+
+			var checkoutPath types.FilePath
+			mockScanner := mock_types.NewMockProductScanner(ctrl)
+			mockScanner.EXPECT().Product().Return(product.ProductOpenSource).AnyTimes()
+			mockScanner.EXPECT().IsEnabledForFolder(gomock.Any()).Return(true).AnyTimes()
+			mockScanner.EXPECT().Scan(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, path types.FilePath) ([]types.Issue, error) {
+				if path == folderConfig.FolderPath {
+					return []types.Issue{}, nil
+				}
+				cfg, ok := ctx2.FolderConfigFromContext(ctx)
+				require.True(t, ok)
+				checkoutPath = cfg.FolderPath
+				assertInheritsWorkspaceFolderConfig(t, folderConfig, cfg)
+				return []types.Issue{}, nil
+			}).Times(2)
+			sc, _ := setupScanner(t, engine, tokenService, mockScanner)
+
+			sc.Scan(ctx2.NewContextWithFolderConfig(t.Context(), folderConfig), folderConfig.FolderPath, types.NoopResultProcessor, nil)
+
+			require.NotEmpty(t, checkoutPath, "the reference scan ran on the base branch checkout")
+			if tc.subfolder != "" {
+				assert.Equal(t, tc.subfolder, filepath.Base(string(checkoutPath)), "the reference scan ran on the subfolder inside the checkout")
+			}
+			checkoutKeys := folderKeys(conf, checkoutPath)
+			assert.NotEmpty(t, checkoutKeys, "the reference scan wrote folder config under the checkout path")
+			for key := range checkoutKeys {
+				assert.Nil(t, conf.Get(key), key)
+				assert.False(t, conf.IsSet(key), key)
+			}
+			fp := strings.ToLower(string(types.PathKey(checkoutPath)))
+			stored, err := os.ReadFile(storageFile)
+			require.NoError(t, err)
+			assert.NotContains(t, strings.ToLower(string(stored)), fp)
+			assert.True(t, folderConfig.GetFeatureFlag("enableUvCLI"), "cleanup leaves the workspace folder alone")
+		})
+	}
+}
+
+func commitSubfolder(t *testing.T, repoDir, subfolder string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(repoDir, subfolder), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(repoDir, subfolder, "package.json"), []byte("{}"), 0o600))
+	testsupport.RunGitForTestRepo(t, repoDir, "add", subfolder)
+	testsupport.RunGitForTestRepo(t, repoDir, "-c", "user.name=Snyk LS Test", "-c", "user.email=snyk-ls-test@example.invalid", "commit", "-m", "add "+subfolder)
 }
 
 // folderKeys returns every key whose folder part is exactly folder, with its current value.
