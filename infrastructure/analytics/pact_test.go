@@ -151,6 +151,7 @@ func withSenderPlatformFields(t *testing.T, body any) map[string]any {
 		"insecure_https":           dsl.Like(false),
 		"network_request_attempts": dsl.Like(1),
 		"proxy":                    dsl.Like(false),
+		"profile":                  dsl.Like(false),
 	}
 	platform["osname"] = dsl.Term("Ubuntu 24.04 LTS", ".+")
 	return expected

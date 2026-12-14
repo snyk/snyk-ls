@@ -108,6 +108,25 @@ func Test_RemoteRepoUrlOverride(t *testing.T) {
 		assert.Equal(t, override, RemoteRepoUrlOverride(resolver, nil))
 	})
 
+	t.Run("strips scheme credentials and keeps SCP-style remotes", func(t *testing.T) {
+		tests := []struct{ name, input, expected string }{
+			{"user and token", "https://user:token@host.example/org/repo.git", "https://host.example/org/repo.git"},
+			{"token only", "https://token@host.example/org/repo.git", "https://host.example/org/repo.git"},
+			{"scp style", "git@host.example:org/repo.git", "git@host.example:org/repo.git"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				resolver, conf := newTestConfigResolver(t)
+				folderPath := types.FilePath(t.TempDir())
+				fc := &types.FolderConfig{FolderPath: folderPath}
+				types.SetFolderUserSetting(conf, folderPath, types.SettingAdditionalParameters,
+					[]string{"--remote-repo-url=" + tt.input})
+
+				assert.Equal(t, tt.expected, RemoteRepoUrlOverride(resolver, fc))
+			})
+		}
+	})
+
 	t.Run("nil resolver", func(t *testing.T) {
 		assert.Empty(t, RemoteRepoUrlOverride(nil, &types.FolderConfig{FolderPath: types.FilePath(t.TempDir())}))
 	})
@@ -142,6 +161,18 @@ func Test_RepoUrlForIgnores(t *testing.T) {
 		resolver, _ := newTestConfigResolver(t)
 		folderPath := types.FilePath(t.TempDir())
 		initGitRepoWithRemote(t, string(folderPath), "https://dummy.dummy.io/gitty.git")
+		fc := &types.FolderConfig{FolderPath: folderPath}
+
+		url, err := RepoUrlForIgnores(resolver, fc)
+
+		require.NoError(t, err)
+		assert.Equal(t, "https://dummy.dummy.io/gitty.git", url)
+	})
+
+	t.Run("strips credentials from the Git remote", func(t *testing.T) {
+		resolver, _ := newTestConfigResolver(t)
+		folderPath := types.FilePath(t.TempDir())
+		initGitRepoWithRemote(t, string(folderPath), "https://user:token@dummy.dummy.io/gitty.git")
 		fc := &types.FolderConfig{FolderPath: folderPath}
 
 		url, err := RepoUrlForIgnores(resolver, fc)
