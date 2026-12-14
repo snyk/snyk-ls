@@ -29,6 +29,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/snyk/code-client-go/pkg/code/sast_contract"
 	"github.com/snyk/go-application-framework/pkg/configuration"
 	gafUtils "github.com/snyk/go-application-framework/pkg/utils"
 
@@ -669,4 +670,55 @@ func Test_filteredFiles_defaultRulesDoNotAliasAcrossFolders(t *testing.T) {
 	gotB := runDispatch(t, sc, rootB)
 	assert.ElementsMatch(t, []string{neverIgnoredFile, "gitignored_in_folder_a_only.txt"}, gotB,
 		"folder A's own-file exclusion rule must not leak into folder B scanned afterwards by the same scanner")
+}
+
+func Test_newFilteredFiles_dotSnykFileExcludes(t *testing.T) {
+	enabled, disabled := true, false
+	tests := []struct {
+		name               string
+		sastSettings       *sast_contract.SastResponse
+		expectFileExcludes bool
+	}{
+		{name: "settings absent", sastSettings: nil, expectFileExcludes: true},
+		{name: "field nil", sastSettings: &sast_contract.SastResponse{SastEnabled: true}, expectFileExcludes: true},
+		{name: "field true", sastSettings: &sast_contract.SastResponse{SastEnabled: true, DotSnykFileExcludesEnabled: &enabled}, expectFileExcludes: true},
+		{name: "field false", sastSettings: &sast_contract.SastResponse{SastEnabled: true, DotSnykFileExcludesEnabled: &disabled}, expectFileExcludes: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc, _ := setupTestScanner(t)
+			root := setupFilterFixture(t, filterFixture{
+				tree: map[string]string{
+					neverIgnoredFile:                 "console.log('app');\n",
+					"not_git_tracked.gitignored_ext": "untracked and gitignored\n",
+					"dc_ignored.dcignored_ext":       "dcignored\n",
+					snykExcludedFile:                 "snyk excluded\n",
+				},
+				ruleFiles: map[string]string{
+					".gitignore": gitignoreRule,
+					".dcignore":  dcignoreRule,
+					".snyk":      snykExcludeRule,
+				},
+			})
+
+			stageFilterFlags(t, sc, root, true, false)
+			if tt.sastSettings != nil {
+				types.SetSastSettings(sc.engine.GetConfiguration(), root, tt.sastSettings)
+			}
+
+			got := runDispatch(t, sc, root)
+
+			assert.Contains(t, got, neverIgnoredFile)
+			assert.Contains(t, got, ".snyk", ".snyk must stay in the upload set")
+			assert.NotContains(t, got, "not_git_tracked.gitignored_ext")
+			if tt.expectFileExcludes {
+				assert.NotContains(t, got, snykExcludedFile)
+				assert.NotContains(t, got, "dc_ignored.dcignored_ext")
+			} else {
+				assert.Contains(t, got, snykExcludedFile)
+				assert.Contains(t, got, "dc_ignored.dcignored_ext")
+			}
+		})
+	}
 }
