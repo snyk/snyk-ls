@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/domain/snyk"
 	"github.com/snyk/snyk-ls/infrastructure/utils"
 	"github.com/snyk/snyk-ls/internal/product"
@@ -869,7 +870,9 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 		name                string
 		preferredOrg        string
 		autoDeterminedOrg   string
+		globalOrg           string
 		orgSetByUser        bool
+		newBuilder          func() *TreeBuilder
 		wantOrgInTooltip    string
 		wantSourcePhrase    string
 		wantNotSourcePhrase string
@@ -890,6 +893,24 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			wantSourcePhrase:    "chosen in settings",
 			wantNotSourcePhrase: "auto-selected",
 		},
+		{
+			name:                "global fallback organization with nil logger",
+			globalOrg:           "00000000-0000-0000-0000-000000000099",
+			orgSetByUser:        false,
+			newBuilder:          func() *TreeBuilder { return NewTreeBuilder(nil) },
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
+			wantSourcePhrase:    "auto-selected",
+			wantNotSourcePhrase: "chosen in settings",
+		},
+		{
+			name:                "global fallback organization with zero-value builder",
+			globalOrg:           "00000000-0000-0000-0000-000000000099",
+			orgSetByUser:        false,
+			newBuilder:          func() *TreeBuilder { return &TreeBuilder{} },
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
+			wantSourcePhrase:    "auto-selected",
+			wantNotSourcePhrase: "chosen in settings",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -897,6 +918,9 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			conf := engine.GetConfiguration()
 			folderPath := types.FilePath("/project")
 
+			if tc.globalOrg != "" {
+				config.SetOrganization(conf, tc.globalOrg)
+			}
 			types.SetPreferredOrgAndOrgSetByUser(conf, folderPath, tc.preferredOrg, tc.orgSetByUser)
 			if tc.autoDeterminedOrg != "" {
 				types.SetAutoDeterminedOrg(conf, folderPath, tc.autoDeterminedOrg)
@@ -924,7 +948,13 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			ws.EXPECT().Folders().Return([]types.Folder{ff}).AnyTimes()
 			ws.EXPECT().GetFolderTrust().Return([]types.Folder{ff}, nil).AnyTimes()
 
-			builder := newBuilderWithCompletedScans()
+			var builder *TreeBuilder
+			if tc.newBuilder != nil {
+				builder = tc.newBuilder()
+				builder.SetProductScanStates(allScansCompleteForFolder(folderPath))
+			} else {
+				builder = newBuilderWithCompletedScans()
+			}
 			builder.SetProductScanErrors(map[types.FilePath]map[product.Product]string{
 				folderPath: {product.ProductCode: utils.ErrSnykCodeNotEnabled},
 			})
@@ -1678,12 +1708,11 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				organization:          "my-auto-org",
 				organizationSetByUser: false,
 				wantContains: []string{
-					"disabled for your Snyk organization",
-					"my-auto-org",
-					"auto-selected",
+					"disabled for your Snyk organization (my-auto-org, auto-selected)",
 					"org admin",
 					"Snyk plugin settings",
 				},
+				wantNotContains: []string{"ID ", "chosen in settings"},
 			},
 			{
 				name:                  "Code with organization chosen in settings names it",
@@ -1693,13 +1722,11 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				organization:          "my-settings-org",
 				organizationSetByUser: true,
 				wantContains: []string{
-					"disabled for your Snyk organization",
-					"my-settings-org",
-					"chosen in settings",
+					"disabled for your Snyk organization (my-settings-org, chosen in settings)",
 					"org admin",
 					"Snyk plugin settings",
 				},
-				wantNotContains: []string{"auto-selected"},
+				wantNotContains: []string{"ID ", "auto-selected"},
 			},
 			{
 				name:                  "Code with an organization known only by its ID labels it as an ID",
@@ -1711,7 +1738,9 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				wantContains: []string{
 					"disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected)",
 					"org admin",
+					"Snyk plugin settings",
 				},
+				wantNotContains: []string{"chosen in settings"},
 			},
 			{
 				name:                  "Code with an organization ID chosen in settings labels it as an ID",
@@ -1722,7 +1751,60 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				organizationSetByUser: true,
 				wantContains: []string{
 					"disabled for your Snyk organization (ID 6F1C2B9E-3A4D-4E5F-8A7B-9C0D1E2F3A4B, chosen in settings)",
+					"org admin",
+					"Snyk plugin settings",
 				},
+				wantNotContains: []string{"auto-selected"},
+			},
+			{
+				name:           "Code with whitespace-only organization keeps existing text",
+				product:        product.ProductCode,
+				issueType:      product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg: utils.ErrSnykCodeNotEnabled,
+				organization:   "   ",
+				wantExact:      existingCodeTooltip,
+			},
+			{
+				name:                  "Code with whitespace-padded canonical UUID trims and labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          " 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b ",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected)",
+					"org admin",
+					"Snyk plugin settings",
+				},
+				wantNotContains: []string{"chosen in settings"},
+			},
+			{
+				name:                  "Code with 32-char hex slug does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "6f1c2b9e3a4d4e5f8a7b9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization (6f1c2b9e3a4d4e5f8a7b9c0d1e2f3a4b, auto-selected)",
+					"org admin",
+					"Snyk plugin settings",
+				},
+				wantNotContains: []string{"ID ", "chosen in settings"},
+			},
+			{
+				name:                  "Code with braced 38-char UUID string does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "{6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b}",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization ({6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b}, auto-selected)",
+					"org admin",
+					"Snyk plugin settings",
+				},
+				wantNotContains: []string{"ID ", "chosen in settings"},
 			},
 			{
 				name:                  "Secrets with auto-selected organization names it",
@@ -1732,11 +1814,11 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				organization:          "secrets-auto-org",
 				organizationSetByUser: false,
 				wantContains: []string{
-					"disabled for your Snyk organization",
-					"secrets-auto-org",
-					"auto-selected",
+					"disabled for your Snyk organization (secrets-auto-org, auto-selected)",
 					"org admin",
+					"Snyk plugin settings",
 				},
+				wantNotContains: []string{"ID ", "chosen in settings"},
 			},
 			{
 				name:                  "Secrets with organization chosen in settings names it",
@@ -1746,12 +1828,11 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				organization:          "secrets-settings-org",
 				organizationSetByUser: true,
 				wantContains: []string{
-					"disabled for your Snyk organization",
-					"secrets-settings-org",
-					"chosen in settings",
+					"disabled for your Snyk organization (secrets-settings-org, chosen in settings)",
 					"org admin",
+					"Snyk plugin settings",
 				},
-				wantNotContains: []string{"auto-selected"},
+				wantNotContains: []string{"ID ", "auto-selected"},
 			},
 		}
 		for _, tt := range tests {

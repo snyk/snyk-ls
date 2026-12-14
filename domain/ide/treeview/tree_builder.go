@@ -84,6 +84,10 @@ type TreeBuilder struct {
 // NewTreeBuilder creates a new TreeBuilder with the given logger and expand state.
 // If expandState is nil, default expand behavior is used (folder/product expanded, file collapsed).
 func NewTreeBuilder(logger *zerolog.Logger, expandState ...*ExpandState) *TreeBuilder {
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
 	var es *ExpandState
 	if len(expandState) > 0 && expandState[0] != nil {
 		es = expandState[0]
@@ -119,6 +123,12 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		untrustedSet[f.Path()] = true
 	}
 
+	logger := b.logger
+	if logger == nil {
+		nop := zerolog.Nop()
+		logger = &nop
+	}
+
 	var folderDataList []FolderData
 	for _, f := range folders {
 		if untrustedSet[f.Path()] {
@@ -148,8 +158,9 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		if cfg != nil {
 			fd.ConsistentIgnoresEnabled = cfg.GetFeatureFlag(featureflag.SnykCodeConsistentIgnores)
 			if conf := cfg.Conf(); conf != nil {
-				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, b.logger)
-				fd.OrganizationSetByUser = types.ReadFolderConfigSnapshot(conf, cfg.FolderPath).OrgSetByUser
+				snapshot := types.ReadFolderConfigSnapshot(conf, cfg.FolderPath)
+				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, logger)
+				fd.OrganizationSetByUser = snapshot.OrgSetByUser
 
 				// Agent Fix is gated per-folder here (each folder's Code node reflects its
 				// own SAST settings). This intentionally differs from the summary panel,
@@ -165,7 +176,6 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 				}
 
 				if fd.DeltaEnabled {
-					snapshot := types.ReadFolderConfigSnapshot(conf, cfg.FolderPath)
 					fd.BaseBranch = snapshot.BaseBranch
 					fd.LocalBranches = snapshot.LocalBranches
 					fd.ReferenceFolderPath = string(snapshot.ReferenceFolderPath)
@@ -992,9 +1002,12 @@ func productSettingsDisabledTooltip(p product.Product) string {
 func productDisabledTooltip(p product.Product, scanError string, organization string, organizationSetByUser bool) string {
 	switch scanError {
 	case utils.ErrSnykCodeNotEnabled, utils.ErrSnykSecretsNotEnabled:
+		organization = strings.TrimSpace(organization)
 		if organization != "" {
-			if _, err := uuid.Parse(organization); err == nil {
-				organization = "ID " + organization
+			if len(organization) == 36 {
+				if _, err := uuid.Parse(organization); err == nil {
+					organization = "ID " + organization
+				}
 			}
 			source := "auto-selected"
 			if organizationSetByUser {

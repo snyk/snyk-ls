@@ -169,8 +169,8 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	sc.Given(`^Snyk Code is not enabled for that organization$`, func() error {
 		return s.runOnScenarioGoroutine(s.snykCodeIsNotEnabledForThatOrganization)
 	})
-	sc.Then(`^the Code node tooltip starts with "([^"]*)"$`, func(ctx context.Context, tooltip string) error {
-		return s.runOnScenarioGoroutine(func() error { return s.theCodeNodeTooltipStartsWith(ctx, tooltip) })
+	sc.Then(`^the Code node tooltip starts with "([^"]*)"$`, func(tooltip string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theCodeNodeTooltipStartsWith(tooltip) })
 	})
 	sc.Given(`^the developer has an established baseline (?:with|for one product with) one known issue$`, func() error {
 		return s.runOnScenarioGoroutine(s.developerHasEstablishedBaseline)
@@ -1026,9 +1026,9 @@ func (s *bddSteps) snykCodeIsNotEnabledForThatOrganization() error {
 	return nil
 }
 
-func (s *bddSteps) theCodeNodeTooltipStartsWith(ctx context.Context, tooltip string) error {
-	if err := s.editorAsksForTheIssueTreeView(ctx); err != nil {
-		return err
+func (s *bddSteps) theCodeNodeTooltipStartsWith(tooltip string) error {
+	if s.lastTreeViewHTML == "" {
+		return errors.New("no tree view HTML was captured by the When step")
 	}
 	expected := `title="` + html.EscapeString(tooltip)
 	if !strings.Contains(s.lastTreeViewHTML, expected) {
