@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/go-application-framework/pkg/analytics"
+	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/instrumentation"
 	"github.com/snyk/go-application-framework/pkg/local_workflows/json_schemas"
@@ -51,6 +52,7 @@ func TestAnalyticsProviderPactV2(t *testing.T) {
 		tokenService.SetToken(engine.GetConfiguration(), "token")
 		config.SetOrganization(engine.GetConfiguration(), orgUUID)
 		config.UpdateApiEndpointsOnConfig(engine.GetConfiguration(), base)
+		disableContributorsFeatureFlag(engine.GetConfiguration())
 
 		// invoke function under test
 		err = SendAnalyticsToAPI(engine, engine.GetConfiguration().GetString(configresolver.UserGlobalKey(types.SettingDeviceId)), orgUUID, v2InstrumentationData)
@@ -106,6 +108,7 @@ func TestAnalyticsPluginInstalled(t *testing.T) {
 		tokenService.SetToken(conf, "token")
 		config.SetOrganization(conf, orgUUID)
 		config.UpdateApiEndpointsOnConfig(conf, base)
+		disableContributorsFeatureFlag(conf)
 
 		// invoke function under test
 		err = SendAnalyticsToAPI(engine, conf.GetString(configresolver.UserGlobalKey(types.SettingDeviceId)), orgUUID, inputData)
@@ -137,6 +140,10 @@ func TestAnalyticsPluginInstalled(t *testing.T) {
 
 // withSenderPlatformFields adds the runtime.platform fields that the analytics sender fills in before posting.
 // osname depends on the host, so only its shape is matched.
+func disableContributorsFeatureFlag(conf configuration.Configuration) {
+	conf.Set("internal_snyk_contributors_enabled", false)
+}
+
 func withSenderPlatformFields(t *testing.T, body any) map[string]any {
 	t.Helper()
 	raw, err := json.Marshal(body)
