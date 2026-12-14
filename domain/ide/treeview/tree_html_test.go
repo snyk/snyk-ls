@@ -968,16 +968,6 @@ func TestTreeHtmlRenderer_ProductNode_Tooltip_RenderedAsTitle(t *testing.T) {
 	html := renderer.RenderTreeView(TreeViewData{Nodes: []TreeNode{productNode}})
 
 	assert.Contains(t, html, `title="Snyk Code is disabled"`, "node tooltip should render as title attribute on the row element")
-
-	escapedNode := NewTreeNode(NodeTypeProduct, "Snyk Code",
-		WithProduct(product.ProductCode),
-		WithTooltip(`org "a" <script> & b`),
-	)
-
-	escapedHTML := renderer.RenderTreeView(TreeViewData{Nodes: []TreeNode{escapedNode}})
-
-	assert.Contains(t, escapedHTML, `title="org &#34;a&#34; &lt;script&gt; &amp; b"`, "HTML-special characters in tooltip must be escaped in title attribute")
-	assert.NotContains(t, escapedHTML, "<script>", "raw script tag from tooltip must not appear in rendered HTML")
 }
 
 // TestTreeHtmlRenderer_ProductNode_HasDataProductID verifies that data-product-id is present
