@@ -80,18 +80,22 @@ type TreeBuilder struct {
 	pendingAutoExpand map[string]bool // deferred auto-expand writes applied after build
 }
 
+func loggerOrNop(logger *zerolog.Logger) *zerolog.Logger {
+	if logger != nil {
+		return logger
+	}
+	nop := zerolog.Nop()
+	return &nop
+}
+
 // NewTreeBuilder creates a new TreeBuilder with the given logger and expand state.
 // If expandState is nil, default expand behavior is used (folder/product expanded, file collapsed).
 func NewTreeBuilder(logger *zerolog.Logger, expandState ...*ExpandState) *TreeBuilder {
-	if logger == nil {
-		nop := zerolog.Nop()
-		logger = &nop
-	}
 	var es *ExpandState
 	if len(expandState) > 0 && expandState[0] != nil {
 		es = expandState[0]
 	}
-	return &TreeBuilder{logger: logger, expandState: es}
+	return &TreeBuilder{logger: loggerOrNop(logger), expandState: es}
 }
 
 // SetProductScanStates sets the per-(folder, product) scan-in-progress state.
@@ -122,11 +126,7 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		untrustedSet[f.Path()] = true
 	}
 
-	logger := b.logger
-	if logger == nil {
-		nop := zerolog.Nop()
-		logger = &nop
-	}
+	logger := loggerOrNop(b.logger)
 
 	var folderDataList []FolderData
 	for _, f := range folders {
