@@ -898,7 +898,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			autoDeterminedOrg:   "folder-auto-org",
 			globalOrg:           "00000000-0000-0000-0000-000000000088",
 			orgSetByUser:        true,
-			wantOrgInTooltip:    "00000000-0000-0000-0000-000000000088",
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000088",
 			wantSourcePhrase:    "chosen in settings",
 			wantNotSourcePhrase: "auto-selected",
 		},
@@ -1842,6 +1842,20 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 					"Snyk plugin settings",
 				},
 				wantNotContains: []string{"ID ", "auto-selected"},
+			},
+			{
+				name:                  "Secrets with an organization known only by its ID labels it as an ID",
+				product:               product.ProductSecrets,
+				issueType:             product.FilterableIssueTypeSecrets,
+				disabledErrMsg:        utils.ErrSnykSecretsNotEnabled,
+				organization:          "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected)",
+					"org admin",
+					"Snyk plugin settings",
+				},
+				wantNotContains: []string{"chosen in settings"},
 			},
 		}
 		for _, tt := range tests {
