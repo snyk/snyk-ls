@@ -894,6 +894,15 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			wantNotSourcePhrase: "auto-selected",
 		},
 		{
+			name:                "organization chosen in settings falling back to global org",
+			autoDeterminedOrg:   "folder-auto-org",
+			globalOrg:           "00000000-0000-0000-0000-000000000088",
+			orgSetByUser:        true,
+			wantOrgInTooltip:    "00000000-0000-0000-0000-000000000088",
+			wantSourcePhrase:    "chosen in settings",
+			wantNotSourcePhrase: "auto-selected",
+		},
+		{
 			name:                "global fallback organization with nil logger",
 			globalOrg:           "00000000-0000-0000-0000-000000000099",
 			orgSetByUser:        false,
