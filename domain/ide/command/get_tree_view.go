@@ -44,7 +44,7 @@ func (cmd *getTreeViewCommand) Execute(_ context.Context) (any, error) {
 		return nil, fmt.Errorf("failed to create tree view renderer: %w", err)
 	}
 
-	builder := treeview.NewTreeBuilder(treeview.GlobalExpandState())
+	builder := treeview.NewTreeBuilder(cmd.engine.GetLogger(), treeview.GlobalExpandState())
 	if cmd.scanStateFunc != nil {
 		state := cmd.scanStateFunc()
 		builder.SetProductScanStates(state.ProductScanStates)
