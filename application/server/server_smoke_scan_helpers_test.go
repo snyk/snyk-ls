@@ -20,13 +20,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/creachadair/jrpc2"
 	sglsp "github.com/sourcegraph/go-lsp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/snyk-ls/internal/product"
@@ -107,11 +110,13 @@ func pollUntil[T any](
 	ctx context.Context,
 	maxWait time.Duration,
 	eval func() (value T, done bool, err error),
-	cancelMsg string,
-	timeoutMsg string,
 ) (T, error) {
-	if value, done, err := eval(); done {
-		return value, err
+	lastValue, done, err := eval()
+	if err != nil || done {
+		return lastValue, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return lastValue, ctxErr
 	}
 
 	ticker := time.NewTicker(time.Millisecond)
@@ -120,16 +125,17 @@ func pollUntil[T any](
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
 
-	var zero T
 	for {
 		select {
 		case <-ctx.Done():
-			return zero, fmt.Errorf("%s: %w", cancelMsg, ctx.Err())
+			return lastValue, ctx.Err()
 		case <-timer.C:
-			return zero, errors.New(timeoutMsg)
+			return lastValue, context.DeadlineExceeded
 		case <-ticker.C:
-			if value, done, err := eval(); done {
-				return value, err
+			value, tickDone, tickErr := eval()
+			lastValue = value
+			if tickErr != nil || tickDone {
+				return lastValue, tickErr
 			}
 		}
 	}
@@ -145,18 +151,26 @@ func waitForTerminalScanParams(
 ) (*types.SnykScanParams, error) {
 	expectedFolderKey := types.PathKey(types.FilePath(cloneTargetDir))
 	productCodename := p.ToProductCodename()
-	return pollUntil(
+	params, err := pollUntil(
 		ctx,
 		maxWait,
 		func() (*types.SnykScanParams, bool, error) {
 			params, err := findTerminalScanParams(jsonRPCRecorder, expectedFolderKey, productCodename, requiredSuccessScans)
-			return params, err != nil || params != nil, err
+			return params, params != nil, err
 		},
-		fmt.Sprintf("canceled waiting for scan (%d required) for product %s in folder %s",
-			requiredSuccessScans, productCodename, cloneTargetDir),
-		fmt.Sprintf("scan did not complete (%d required) for product %s in folder %s within %s",
-			requiredSuccessScans, productCodename, cloneTargetDir, maxWait),
 	)
+	if err == nil {
+		return params, nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil, fmt.Errorf("canceled waiting for scan (%d required) for product %s in folder %s: %w",
+			requiredSuccessScans, productCodename, cloneTargetDir, err)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, fmt.Errorf("scan did not complete (%d required) for product %s in folder %s within %s: %w",
+			requiredSuccessScans, productCodename, cloneTargetDir, maxWait, err)
+	}
+	return nil, err
 }
 
 // findTerminalScanParams returns the first non-Success terminal $/snyk.scan notification so
@@ -217,65 +231,51 @@ func validateCompletedScanParams(params *types.SnykScanParams) error {
 	return nil
 }
 
-func isTargetProductDiagnostic(diagnostic types.Diagnostic, p product.Product) bool {
-	diagnosticCode, ok := diagnostic.Code.(string)
-	if ok && diagnosticCode == "Snyk Error" {
-		return false
-	}
-	return diagnostic.Source == string(p)
+func isTargetProductIssueDiagnostic(diagnostic types.Diagnostic, p product.Product) bool {
+	return diagnostic.Code != "Snyk Error" && diagnostic.Source == string(p)
 }
 
-func getPublishedDiagnosticsForFolder(
+func getPublishedProductIssuesForFolder(
 	recorder notificationFinder,
 	p product.Product,
 	folderPath types.FilePath,
-) (issues []types.ScanIssue, receivedForFolder bool, err error) {
+) ([]types.ScanIssue, error) {
 	// A publishDiagnostics notification replaces, not adds to, the previously published
 	// diagnostics for its URI (LSP spec) — only the latest notification per URI counts.
 	latestByURI := make(map[sglsp.DocumentURI]types.PublishDiagnosticsParams)
-	// Track whether a URI ever carried target-product diagnostics so empty clears
-	// count for direct clears or target-product clears, and partial clears (e.g.
-	// [OSS, Code] -> [OSS]) still count as receivedForFolder for Code.
-	uriHasTarget := make(map[sglsp.DocumentURI]bool)
 
 	notifications := recorder.FindNotificationsByMethod("textDocument/publishDiagnostics")
 	for _, n := range notifications {
 		diagnosticsParams := types.PublishDiagnosticsParams{}
-		if unmarshalErr := n.UnmarshalParams(&diagnosticsParams); unmarshalErr != nil {
-			return nil, false, fmt.Errorf("failed to unmarshal textDocument/publishDiagnostics params (raw=%s): %w", n.ParamString(), unmarshalErr)
+		if err := n.UnmarshalParams(&diagnosticsParams); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal textDocument/publishDiagnostics params (raw=%s): %w", n.ParamString(), err)
 		}
 		latestByURI[diagnosticsParams.URI] = diagnosticsParams
-		for _, diagnostic := range diagnosticsParams.Diagnostics {
-			if isTargetProductDiagnostic(diagnostic, p) {
-				uriHasTarget[diagnosticsParams.URI] = true
-			} else if _, seen := uriHasTarget[diagnosticsParams.URI]; !seen {
-				uriHasTarget[diagnosticsParams.URI] = false
-			}
-		}
 	}
 
-	for docURI, diagnosticsParams := range latestByURI {
+	var issues []types.ScanIssue
+	for _, docURI := range slices.Sorted(maps.Keys(latestByURI)) {
 		if !uri.FolderContains(folderPath, uri.PathFromUri(docURI)) {
 			continue
 		}
-		hasTarget, sawNonEmpty := uriHasTarget[docURI]
-		if hasTarget || (len(diagnosticsParams.Diagnostics) == 0 && !sawNonEmpty) {
-			receivedForFolder = true
-		}
+		diagnosticsParams := latestByURI[docURI]
 		for _, diagnostic := range diagnosticsParams.Diagnostics {
-			if !isTargetProductDiagnostic(diagnostic, p) {
+			if !isTargetProductIssueDiagnostic(diagnostic, p) {
 				continue
 			}
 			issues = append(issues, diagnostic.Data)
 		}
 	}
-	return issues, receivedForFolder, nil
+	return issues, nil
 }
 
+// assert.NoError is intentional (not require.NoError): require.Eventually runs this on a child goroutine where t.FailNow() is unsafe.
 func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) []types.ScanIssue {
 	t.Helper()
-	issues, _, err := getPublishedDiagnosticsForFolder(jsonRPCRecorder, p, folderPath)
-	require.NoError(t, err)
+	issues, err := getPublishedProductIssuesForFolder(jsonRPCRecorder, p, folderPath)
+	if !assert.NoError(t, err) {
+		return nil
+	}
 	return issues
 }
 
@@ -290,62 +290,43 @@ func waitForDeltaDiagnostics(
 	p product.Product,
 	folderPath types.FilePath,
 	maxWait time.Duration,
-	check func(issues []types.ScanIssue, receivedForFolder bool) string,
+	check func(issues []types.ScanIssue) string,
 ) error {
-	var lastFailure string
-	var evalErr error
-	cancelMsg := fmt.Sprintf("canceled waiting for delta diagnostics for %s in %s", p, folderPath)
-	timeoutMsg := fmt.Sprintf("delta diagnostics condition not satisfied for %s in %s within %s", p, folderPath, maxWait)
-
-	_, err := pollUntil(
+	lastFailure, err := pollUntil(
 		ctx,
 		maxWait,
-		func() (struct{}, bool, error) {
-			issues, receivedForFolder, diagErr := getPublishedDiagnosticsForFolder(jsonRPCRecorder, p, folderPath)
+		func() (string, bool, error) {
+			issues, diagErr := getPublishedProductIssuesForFolder(jsonRPCRecorder, p, folderPath)
 			if diagErr != nil {
-				evalErr = diagErr
-				return struct{}{}, true, diagErr
+				return "", false, diagErr
 			}
-			failureMsg := check(issues, receivedForFolder)
-			if failureMsg == "" {
-				return struct{}{}, true, nil
-			}
-			lastFailure = failureMsg
-			return struct{}{}, false, nil
+			failureMsg := check(issues)
+			return failureMsg, failureMsg == "", nil
 		},
-		cancelMsg,
-		timeoutMsg,
 	)
-	if err == nil || evalErr != nil {
-		return err
+	if err == nil {
+		return nil
 	}
-	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-		return fmt.Errorf("%s (last failure: %s): %w", cancelMsg, lastFailure, ctxErr)
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("canceled waiting for delta diagnostics for %s in %s (last failure: %s): %w", p, folderPath, lastFailure, err)
 	}
-	return fmt.Errorf("%s: %s", timeoutMsg, lastFailure)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("delta diagnostics condition not satisfied for %s in %s within %s: %s: %w", p, folderPath, maxWait, lastFailure, err)
+	}
+	return err
 }
 
 // assertDeltaNewIssuesInFile waits for delta-enriched diagnostics to drain and asserts that
 // all remaining issues are marked IsNew and reported only for the expected file path.
 func assertDeltaNewIssuesInFile(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath, expectedNewIssuePath string) {
 	t.Helper()
-	expectedPath := filepath.Clean(expectedNewIssuePath)
-	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(currentIssues []types.ScanIssue, _ bool) string {
-		if msg := deltaNewIssuesFailureMessage(currentIssues); msg != "" {
-			return msg
-		}
-		for _, issue := range currentIssues {
-			gotPath := filepath.Clean(string(issue.FilePath))
-			if gotPath != expectedPath {
-				return fmt.Sprintf("expected new issue filepath %q, got %q", expectedPath, gotPath)
-			}
-		}
-		return ""
+	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(currentIssues []types.ScanIssue) string {
+		return deltaNewIssuesFailureMessage(currentIssues, expectedNewIssuePath)
 	})
 	require.NoError(t, err)
 }
 
-func deltaNewIssuesFailureMessage(issues []types.ScanIssue) string {
+func deltaNewIssuesFailureMessage(issues []types.ScanIssue, expectedPath string) string {
 	if len(issues) == 0 {
 		return "no diagnostics received"
 	}
@@ -364,16 +345,24 @@ func deltaNewIssuesFailureMessage(issues []types.ScanIssue) string {
 	if hasStale {
 		return "stale diagnostics with IsNew=false still present alongside IsNew=true issues"
 	}
+	cleanExpected := filepath.Clean(expectedPath)
+	for _, issue := range issues {
+		gotPath := filepath.Clean(string(issue.FilePath))
+		if gotPath != cleanExpected {
+			return fmt.Sprintf("expected new issue filepath %q, got %q", cleanExpected, gotPath)
+		}
+	}
 	return ""
 }
 
-// assertDeltaNoNewIssues waits for cleared diagnostics; requiring receivedForFolder assumes Pass 1 published baseline diagnostics for folderPath that Pass 2 cleared.
+// assertDeltaNoNewIssues waits for published diagnostics for p in folderPath to be empty.
+// Accepting zero publishDiagnostics notifications is required when Pass 1 finds zero issues
+// (such as JavaGoof), while baseline-vuln fixtures wait for Pass 2 clears to drain. Note
+// that a negative notification-only check cannot catch a Pass 2 diagnostic still in flight
+// behind $/snyk.scan #2.
 func assertDeltaNoNewIssues(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) {
 	t.Helper()
-	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(issueList []types.ScanIssue, receivedForFolder bool) string {
-		if !receivedForFolder {
-			return "no diagnostics received for folder yet"
-		}
+	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(issueList []types.ScanIssue) string {
 		if len(issueList) != 0 {
 			return fmt.Sprintf("expected no issues for delta with no new change, got %d", len(issueList))
 		}
