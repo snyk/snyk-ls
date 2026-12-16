@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -38,17 +39,17 @@ import (
 
 type pollTriggeredRecorder struct {
 	*testsupport.JsonRPCRecorder
-	triggerMethod string
-	once          sync.Once
-	polled        chan struct{}
-	polls         atomic.Int64
+	triggerMethod  string
+	afterFirstPoll []jrpc2.Request
+	once           sync.Once
+	polls          atomic.Int64
 }
 
-func newPollTriggeredRecorder(base *testsupport.JsonRPCRecorder, triggerMethod string) *pollTriggeredRecorder {
+func newPollTriggeredRecorder(base *testsupport.JsonRPCRecorder, triggerMethod string, afterFirstPoll ...jrpc2.Request) *pollTriggeredRecorder {
 	return &pollTriggeredRecorder{
 		JsonRPCRecorder: base,
 		triggerMethod:   triggerMethod,
-		polled:          make(chan struct{}),
+		afterFirstPoll:  afterFirstPoll,
 	}
 }
 
@@ -56,28 +57,13 @@ func (r *pollTriggeredRecorder) FindNotificationsByMethod(method string) []jrpc2
 	reqs := r.JsonRPCRecorder.FindNotificationsByMethod(method)
 	if method == r.triggerMethod {
 		r.polls.Add(1)
-		r.once.Do(func() { close(r.polled) })
+		r.once.Do(func() {
+			for _, req := range r.afterFirstPoll {
+				r.Record(req)
+			}
+		})
 	}
 	return reqs
-}
-
-func recordAfterFirstPoll(t *testing.T, triggerRecorder *pollTriggeredRecorder, reqs ...jrpc2.Request) {
-	t.Helper()
-	ctx := t.Context()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	t.Cleanup(wg.Wait)
-	go func() {
-		defer wg.Done()
-		select {
-		case <-triggerRecorder.polled:
-		case <-ctx.Done():
-			return
-		}
-		for _, req := range reqs {
-			triggerRecorder.Record(req)
-		}
-	}()
 }
 
 func buildNotification(t *testing.T, method string, params any) jrpc2.Request {
@@ -357,6 +343,7 @@ func Test_ValidateCompletedScanParams(t *testing.T) {
 		name               string
 		params             *types.SnykScanParams
 		wantErrContains    []string
+		wantErrNotContains []string
 		wantTransient      bool
 		wantPresentableErr bool
 	}{
@@ -393,7 +380,8 @@ func Test_ValidateCompletedScanParams(t *testing.T) {
 				Product:    product.ProductCode.ToProductCodename(),
 				FolderPath: "/tmp/repo",
 			},
-			wantErrContains: []string{"scan failed", "Product: code", "Folder: /tmp/repo"},
+			wantErrContains:    []string{"scan failed", "Product: code", "Folder: /tmp/repo"},
+			wantErrNotContains: []string{"<nil>"},
 		},
 		{
 			name: "error status with transient 429 is classified as transient",
@@ -459,6 +447,9 @@ func Test_ValidateCompletedScanParams(t *testing.T) {
 			for _, fragment := range tc.wantErrContains {
 				assert.ErrorContains(t, err, fragment)
 			}
+			for _, forbidden := range tc.wantErrNotContains {
+				assert.NotContains(t, err.Error(), forbidden)
+			}
 			assert.Equal(t, tc.wantTransient, errors.Is(err, errTransientScan))
 			var pe types.PresentableError
 			assert.Equal(t, tc.wantPresentableErr, errors.As(err, &pe))
@@ -473,59 +464,39 @@ func Test_CheckForDeltaScanParams_NewVulns_NormalOrder(t *testing.T) {
 	t.Parallel()
 
 	fix := setupDeltaPass1(t, true)
-	scanRecorder := newPollTriggeredRecorder(fix.recorder, "$/snyk.scan")
-
-	recordAfterFirstPoll(
-		t,
-		scanRecorder,
+	scanRecorder := newPollTriggeredRecorder(
+		fix.recorder,
+		"$/snyk.scan",
 		buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}),
 		buildDiagnosticsNotification(t, fix.newFile, []types.Diagnostic{makeCodeDiagnostic(fix.newFile, "new-1", true)}),
 		buildScanNotification(t, product.ProductCode, fix.folderPath, types.Success, "", types.DeltaStatus{}),
 	)
 
 	checkForDeltaScanParams(t, scanRecorder, fix.folderDir, product.ProductCode)
-	assert.GreaterOrEqual(t, scanRecorder.polls.Load(), int64(2))
+	assert.Equal(t, int64(2), scanRecorder.polls.Load())
 	require.Len(t, fix.recorder.FindNotificationsByMethod("$/snyk.scan"), 2, "checkForDeltaScanParams must wait for Pass 2 $/snyk.scan")
-	assertDeltaNewIssuesInFile(t, fix.recorder, product.ProductCode, fix.folderPath, filepath.Clean(string(fix.newFile)))
+
+	uncleanedExpectedPath := fix.folderDir + string(filepath.Separator) + "." + string(filepath.Separator) + "vulns.js"
+	assertDeltaNewIssuesInFile(t, fix.recorder, product.ProductCode, fix.folderPath, uncleanedExpectedPath)
 }
 
-func Test_CheckForDeltaScanParams_NewVulns_ReorderedByClient(t *testing.T) {
+func Test_AssertDeltaNewIssuesInFile_WaitsForPass2Diagnostics(t *testing.T) {
 	t.Parallel()
 
 	fix := setupDeltaPass1(t, true)
-	// Pass 2 $/snyk.scan arrives BEFORE Pass 2 diagnostics (jrpc2 client notification reordering).
-	fix.recorder.Record(buildScanNotification(t, product.ProductCode, fix.folderPath, types.Success, "", types.DeltaStatus{}))
-
-	checkForDeltaScanParams(t, fix.recorder, fix.folderDir, product.ProductCode)
-
-	diagRecorder := newPollTriggeredRecorder(fix.recorder, "textDocument/publishDiagnostics")
-	recordAfterFirstPoll(
-		t,
-		diagRecorder,
-		buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}),
-		buildDiagnosticsNotification(t, fix.newFile, []types.Diagnostic{makeCodeDiagnostic(fix.newFile, "new-1", true)}),
-	)
-
-	assertDeltaNewIssuesInFile(t, diagRecorder, product.ProductCode, fix.folderPath, filepath.Clean(string(fix.newFile)))
-	assert.GreaterOrEqual(t, diagRecorder.polls.Load(), int64(2))
-}
-
-func Test_CheckForDeltaScanParams_NewVulns_PartialPass2ReorderedByClient(t *testing.T) {
-	t.Parallel()
-
-	fix := setupDeltaPass1(t, true)
-	// vulns.js Pass 2 (IsNew=true) + $/snyk.scan #2 arrive before app.js Pass 2 clearing notification.
+	// Partial Pass 2: vulns.js (IsNew=true) + $/snyk.scan #2 arrive before app.js clearing notification.
 	fix.recorder.Record(buildDiagnosticsNotification(t, fix.newFile, []types.Diagnostic{makeCodeDiagnostic(fix.newFile, "new-1", true)}))
 	fix.recorder.Record(buildScanNotification(t, product.ProductCode, fix.folderPath, types.Success, "", types.DeltaStatus{}))
 
-	checkForDeltaScanParams(t, fix.recorder, fix.folderDir, product.ProductCode)
-
-	diagRecorder := newPollTriggeredRecorder(fix.recorder, "textDocument/publishDiagnostics")
-	recordAfterFirstPoll(t, diagRecorder, buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}))
+	diagRecorder := newPollTriggeredRecorder(
+		fix.recorder,
+		"textDocument/publishDiagnostics",
+		buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}),
+	)
 
 	expectedNewFilePath := filepath.Clean(string(fix.newFile))
 	assertDeltaNewIssuesInFile(t, diagRecorder, product.ProductCode, fix.folderPath, expectedNewFilePath)
-	assert.GreaterOrEqual(t, diagRecorder.polls.Load(), int64(2))
+	assert.Equal(t, int64(2), diagRecorder.polls.Load())
 
 	issues := getIssueListFromPublishDiagnosticsNotification(t, fix.recorder, product.ProductCode, fix.folderPath)
 	require.Len(t, issues, 1)
@@ -536,45 +507,72 @@ func Test_CheckForDeltaScanParams_NewVulns_PartialPass2ReorderedByClient(t *test
 func Test_DeltaNewIssuesFailureMessage(t *testing.T) {
 	t.Parallel()
 
+	folderDir := filepath.FromSlash("/tmp/repo")
+	expectedFile := filepath.Join(folderDir, "vulns.js")
+	uncleanedExpectedFile := folderDir + string(filepath.Separator) + "." + string(filepath.Separator) + "vulns.js"
+	wrongFile := filepath.Join(folderDir, "app.js")
+
 	tests := []struct {
-		name   string
-		issues []types.ScanIssue
-		want   string
+		name         string
+		issues       []types.ScanIssue
+		expectedPath string
+		want         string
 	}{
 		{
-			name:   "empty diagnostics",
-			issues: nil,
-			want:   "no diagnostics received",
+			name:         "empty diagnostics",
+			issues:       nil,
+			expectedPath: expectedFile,
+			want:         "no diagnostics received",
 		},
 		{
 			name: "all issues have IsNew=false",
 			issues: []types.ScanIssue{
-				{Id: "base-1", IsNew: false},
-				{Id: "base-2", IsNew: false},
+				{Id: "base-1", FilePath: types.FilePath(expectedFile), IsNew: false},
+				{Id: "base-2", FilePath: types.FilePath(expectedFile), IsNew: false},
 			},
-			want: "diagnostics received but no issues with IsNew=true",
+			expectedPath: expectedFile,
+			want:         "diagnostics received but no issues with IsNew=true",
 		},
 		{
 			name: "mixed IsNew=true and stale IsNew=false issues",
 			issues: []types.ScanIssue{
-				{Id: "new-1", IsNew: true},
-				{Id: "base-1", IsNew: false},
+				{Id: "new-1", FilePath: types.FilePath(expectedFile), IsNew: true},
+				{Id: "base-1", FilePath: types.FilePath(wrongFile), IsNew: false},
 			},
-			want: "stale diagnostics with IsNew=false still present alongside IsNew=true issues",
+			expectedPath: expectedFile,
+			want:         "stale diagnostics with IsNew=false still present alongside IsNew=true issues",
 		},
 		{
-			name: "all issues have IsNew=true",
+			name: "IsNew=true issue in wrong file reports expected and actual paths",
 			issues: []types.ScanIssue{
-				{Id: "new-1", IsNew: true},
+				{Id: "new-1", FilePath: types.FilePath(wrongFile), IsNew: true},
 			},
-			want: "",
+			expectedPath: expectedFile,
+			want:         fmt.Sprintf("expected new issue filepath %q, got %q", expectedFile, wrongFile),
+		},
+		{
+			name: "all issues have IsNew=true in expected file",
+			issues: []types.ScanIssue{
+				{Id: "new-1", FilePath: types.FilePath(expectedFile), IsNew: true},
+			},
+			expectedPath: expectedFile,
+			want:         "",
+		},
+		{
+			name: "IsNew=true issue in expected file with uncleaned path succeeds",
+			issues: []types.ScanIssue{
+				{Id: "new-1", FilePath: types.FilePath(expectedFile), IsNew: true},
+				{Id: "new-2", FilePath: types.FilePath(filepath.Join(folderDir, "sub") + string(filepath.Separator) + ".." + string(filepath.Separator) + "vulns.js"), IsNew: true},
+			},
+			expectedPath: uncleanedExpectedFile,
+			want:         "",
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, deltaNewIssuesFailureMessage(tc.issues))
+			assert.Equal(t, tc.want, deltaNewIssuesFailureMessage(tc.issues, tc.expectedPath))
 		})
 	}
 }
@@ -588,23 +586,25 @@ func Test_CheckForDeltaScanParams_NoNewIssuesFound_ReorderedByClient(t *testing.
 
 	checkForDeltaScanParams(t, fix.recorder, fix.folderDir, product.ProductCode)
 
-	diagRecorder := newPollTriggeredRecorder(fix.recorder, "textDocument/publishDiagnostics")
-	recordAfterFirstPoll(t, diagRecorder, buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}))
+	diagRecorder := newPollTriggeredRecorder(
+		fix.recorder,
+		"textDocument/publishDiagnostics",
+		buildDiagnosticsNotification(t, fix.baselineFile, []types.Diagnostic{}),
+	)
 
 	assertDeltaNoNewIssues(t, diagRecorder, product.ProductCode, fix.folderPath)
-	assert.GreaterOrEqual(t, diagRecorder.polls.Load(), int64(2))
+	assert.Equal(t, int64(2), diagRecorder.polls.Load())
 }
 
-func Test_CheckForDeltaScanParams_NoNewIssuesFound_WaitsForInitialDiagnostics(t *testing.T) {
+func Test_AssertDeltaNoNewIssues_AllowsZeroBaselineNotifications(t *testing.T) {
 	t.Parallel()
 
 	recorder := &testsupport.JsonRPCRecorder{}
 	folderDir := t.TempDir()
 	folderPath := types.FilePath(folderDir)
-	baselineFile := types.FilePath(filepath.Join(folderDir, "app.js"))
 	unrelatedFile := types.FilePath(filepath.Join(t.TempDir(), "other.js"))
 
-	// Unrelated folder diagnostics plus $/snyk.scan #1 and #2 arrive before ANY publishDiagnostics for folderPath.
+	// Unrelated folder diagnostics plus $/snyk.scan #1 and #2 completed with zero publishDiagnostics for folderPath.
 	recorder.Record(buildDiagnosticsNotification(t, unrelatedFile, []types.Diagnostic{makeCodeDiagnostic(unrelatedFile, "other-1", false)}))
 	recorder.Record(buildScanNotification(t, product.ProductCode, folderPath, types.Success, "", types.DeltaStatus{}))
 	recorder.Record(buildScanNotification(t, product.ProductCode, folderPath, types.Success, "", types.DeltaStatus{}))
@@ -612,24 +612,11 @@ func Test_CheckForDeltaScanParams_NoNewIssuesFound_WaitsForInitialDiagnostics(t 
 	checkForDeltaScanParams(t, recorder, folderDir, product.ProductCode)
 
 	diagRecorder := newPollTriggeredRecorder(recorder, "textDocument/publishDiagnostics")
-	recordAfterFirstPoll(
-		t,
-		diagRecorder,
-		buildDiagnosticsNotification(t, baselineFile, []types.Diagnostic{makeCodeDiagnostic(baselineFile, "base-1", false)}),
-		buildDiagnosticsNotification(t, baselineFile, []types.Diagnostic{}),
-	)
-
 	assertDeltaNoNewIssues(t, diagRecorder, product.ProductCode, folderPath)
-	assert.GreaterOrEqual(t, diagRecorder.polls.Load(), int64(2), "assertDeltaNoNewIssues must wait for diagnostics for folderPath to arrive and clear")
-
-	issues, received, err := getPublishedDiagnosticsForFolder(recorder, product.ProductCode, folderPath)
-	require.NoError(t, err)
-	assert.True(t, received)
-	assert.Empty(t, issues)
-	assert.Len(t, recorder.FindNotificationsByMethod("textDocument/publishDiagnostics"), 3)
+	assert.Equal(t, int64(1), diagRecorder.polls.Load(), "assertDeltaNoNewIssues must succeed immediately when no diagnostics were emitted for folderPath")
 }
 
-func Test_GetPublishedDiagnosticsForFolder(t *testing.T) {
+func Test_GetPublishedProductIssuesForFolder(t *testing.T) {
 	t.Parallel()
 
 	folderDir := t.TempDir()
@@ -661,12 +648,10 @@ func Test_GetPublishedDiagnosticsForFolder(t *testing.T) {
 		name            string
 		events          []diagEvent
 		wantIssueIDs    []string
-		wantReceived    bool
 		wantErrContains string
 	}{
 		{
-			name:         "empty recorder returns receivedForFolder false and no issues",
-			wantReceived: false,
+			name: "empty recorder returns no issues",
 		},
 		{
 			name: "latest-per-URI replaces earlier diagnostics and empty diagnostics clears URI",
@@ -677,97 +662,32 @@ func Test_GetPublishedDiagnosticsForFolder(t *testing.T) {
 				{filePath: fileB, diags: []types.Diagnostic{}},
 			},
 			wantIssueIDs: []string{"a-2"},
-			wantReceived: true,
 		},
 		{
-			name: "empty diagnostics clears URI and sets receivedForFolder true",
+			name: "multiple URIs are returned in deterministic sorted URI order",
 			events: []diagEvent{
+				{filePath: fileB, diags: []types.Diagnostic{makeDiagnostic(product.ProductCode, fileB, "b-1", false)}},
 				{filePath: fileA, diags: []types.Diagnostic{makeDiagnostic(product.ProductCode, fileA, "a-1", false)}},
-				{filePath: fileA, diags: []types.Diagnostic{}},
 			},
-			wantReceived: true,
+			wantIssueIDs: []string{"a-1", "b-1"},
 		},
 		{
-			name: "direct empty clear sets receivedForFolder true",
-			events: []diagEvent{
-				{filePath: fileA, diags: []types.Diagnostic{}},
-			},
-			wantReceived: true,
-		},
-		{
-			name: "OSS-only diagnostic followed by empty clear does not set receivedForFolder for ProductCode",
-			events: []diagEvent{
-				{filePath: fileA, diags: []types.Diagnostic{makeDiagnostic(product.ProductOpenSource, fileA, "oss-1", false)}},
-				{filePath: fileA, diags: []types.Diagnostic{}},
-			},
-			wantReceived: false,
-		},
-		{
-			name: "Snyk Error diagnostic followed by empty clear does not set receivedForFolder",
-			events: []diagEvent{
-				{filePath: fileA, diags: []types.Diagnostic{makeSnykErrorDiagnostic(product.ProductCode, fileA)}},
-				{filePath: fileA, diags: []types.Diagnostic{}},
-			},
-			wantReceived: false,
-		},
-		{
-			name: "mixed OSS and Code diagnostics followed by empty clear sets receivedForFolder true",
-			events: []diagEvent{
-				{
-					filePath: fileA,
-					diags: []types.Diagnostic{
-						makeDiagnostic(product.ProductOpenSource, fileA, "oss-1", false),
-						makeDiagnostic(product.ProductCode, fileA, "code-1", false),
-					},
-				},
-				{filePath: fileA, diags: []types.Diagnostic{}},
-			},
-			wantReceived: true,
-		},
-		{
-			name: "mixed OSS and Code diagnostics followed by OSS-only (Code cleared) sets receivedForFolder true",
-			events: []diagEvent{
-				{
-					filePath: fileA,
-					diags: []types.Diagnostic{
-						makeDiagnostic(product.ProductOpenSource, fileA, "oss-1", false),
-						makeDiagnostic(product.ProductCode, fileA, "code-1", false),
-					},
-				},
-				{filePath: fileA, diags: []types.Diagnostic{makeDiagnostic(product.ProductOpenSource, fileA, "oss-1", false)}},
-			},
-			wantIssueIDs: nil,
-			wantReceived: true,
-		},
-		{
-			name: "Code diagnostic followed by Snyk Error diagnostic sets receivedForFolder true",
-			events: []diagEvent{
-				{filePath: fileA, diags: []types.Diagnostic{makeDiagnostic(product.ProductCode, fileA, "code-1", false)}},
-				{filePath: fileA, diags: []types.Diagnostic{makeSnykErrorDiagnostic(product.ProductCode, fileA)}},
-			},
-			wantIssueIDs: nil,
-			wantReceived: true,
-		},
-		{
-			name: "Snyk Error diagnostic on folderPath is ignored and does not set receivedForFolder",
+			name: "Snyk Error diagnostic on folderPath is ignored",
 			events: []diagEvent{
 				{filePath: fileA, diags: []types.Diagnostic{makeSnykErrorDiagnostic(product.ProductCode, fileA)}},
 			},
-			wantReceived: false,
 		},
 		{
-			name: "non-target product diagnostic on folderPath is ignored and does not set receivedForFolder",
+			name: "non-target product diagnostic on folderPath is ignored",
 			events: []diagEvent{
 				{filePath: fileA, diags: []types.Diagnostic{makeDiagnostic(product.ProductOpenSource, fileA, "oss-1", false)}},
 			},
-			wantReceived: false,
 		},
 		{
-			name: "diagnostics outside folderPath are ignored and do not set receivedForFolder",
+			name: "diagnostics outside folderPath are ignored",
 			events: []diagEvent{
 				{filePath: outsideFile, diags: []types.Diagnostic{makeDiagnostic(product.ProductCode, outsideFile, "out-1", false)}},
 			},
-			wantReceived: false,
 		},
 		{
 			name: "mixed Snyk Error, non-target product, and target product diagnostics returns only target product issues",
@@ -782,7 +702,6 @@ func Test_GetPublishedDiagnosticsForFolder(t *testing.T) {
 				},
 			},
 			wantIssueIDs: []string{"code-1"},
-			wantReceived: true,
 		},
 		{
 			name: "malformed JSON params returns wrapped error containing raw payload",
@@ -806,41 +725,26 @@ func Test_GetPublishedDiagnosticsForFolder(t *testing.T) {
 				recorder.Record(buildDiagnosticsNotification(t, ev.filePath, ev.diags))
 			}
 
-			issues, receivedForFolder, err := getPublishedDiagnosticsForFolder(recorder, product.ProductCode, folderPath)
+			issues, err := getPublishedProductIssuesForFolder(recorder, product.ProductCode, folderPath)
 			if tc.wantErrContains != "" {
 				require.Error(t, err)
 				assert.ErrorContains(t, err, tc.wantErrContains)
-				assert.False(t, receivedForFolder)
 				assert.Nil(t, issues)
 				return
 			}
 
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantReceived, receivedForFolder)
+			if len(tc.wantIssueIDs) == 0 {
+				assert.Empty(t, issues)
+				return
+			}
 			gotIDs := make([]string, 0, len(issues))
 			for _, issue := range issues {
 				gotIDs = append(gotIDs, issue.Id)
 			}
-			assert.ElementsMatch(t, tc.wantIssueIDs, gotIDs)
+			assert.Equal(t, tc.wantIssueIDs, gotIDs)
 		})
 	}
-}
-
-func Test_RecordAfterFirstPoll_ExitsCleanlyWithoutPoll(t *testing.T) {
-	t.Parallel()
-
-	base := &testsupport.JsonRPCRecorder{}
-	// Registered before recordAfterFirstPoll so LIFO cleanup runs wg.Wait() first.
-	t.Cleanup(func() {
-		assert.Empty(t, base.FindNotificationsByMethod("$/snyk.scan"))
-	})
-
-	scanRecorder := newPollTriggeredRecorder(base, "$/snyk.scan")
-	recordAfterFirstPoll(
-		t,
-		scanRecorder,
-		buildScanNotification(t, product.ProductCode, types.FilePath(filepath.FromSlash("/tmp/repo")), types.Success, "", types.DeltaStatus{}),
-	)
 }
 
 func Test_CheckForScanParams_SingleScanSuccess(t *testing.T) {
@@ -858,10 +762,141 @@ func Test_CheckForScanParams_SingleScanSuccess(t *testing.T) {
 	assert.Equal(t, int64(1), scanRecorder.polls.Load(), "checkForScanParams must not redundantly re-poll after finding terminal scan params")
 }
 
+func Test_PollUntil(t *testing.T) {
+	t.Parallel()
+
+	t.Run("immediate success returns after 1 call", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		val, err := pollUntil(t.Context(), 10*time.Second, func() (string, bool, error) {
+			calls++
+			return "ready", true, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "ready", val)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("retries until done", func(t *testing.T) {
+		t.Parallel()
+
+		calls := 0
+		val, err := pollUntil(t.Context(), 5*time.Second, func() (int, bool, error) {
+			calls++
+			if calls < 3 {
+				return 0, false, nil
+			}
+			return 42, true, nil
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 42, val)
+		assert.Equal(t, 3, calls)
+	})
+
+	t.Run("fail-fast error returns immediately without waiting maxWait", func(t *testing.T) {
+		t.Parallel()
+
+		sentinel := errors.New("boom")
+		calls := 0
+		val, err := pollUntil(t.Context(), 10*time.Second, func() (string, bool, error) {
+			calls++
+			return "", true, sentinel
+		})
+		require.ErrorIs(t, err, sentinel)
+		assert.Empty(t, val)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("fail-fast error with done=false returns immediately without waiting maxWait", func(t *testing.T) {
+		t.Parallel()
+
+		sentinel := errors.New("boom")
+		calls := 0
+		val, err := pollUntil(t.Context(), 10*time.Second, func() (string, bool, error) {
+			calls++
+			return "partial", false, sentinel
+		})
+		require.ErrorIs(t, err, sentinel)
+		assert.Equal(t, "partial", val)
+		assert.Equal(t, 1, calls)
+	})
+
+	t.Run("fail-fast error with done=false on later tick returns immediately", func(t *testing.T) {
+		t.Parallel()
+
+		sentinel := errors.New("boom-later")
+		calls := 0
+		val, err := pollUntil(t.Context(), 10*time.Second, func() (string, bool, error) {
+			calls++
+			if calls == 1 {
+				return "attempt-1", false, nil
+			}
+			return "attempt-2", false, sentinel
+		})
+		require.ErrorIs(t, err, sentinel)
+		assert.Equal(t, "attempt-2", val)
+		assert.Equal(t, 2, calls)
+	})
+
+	t.Run("timeout returns last value and context.DeadlineExceeded", func(t *testing.T) {
+		t.Parallel()
+
+		val, err := pollUntil(t.Context(), 15*time.Millisecond, func() (string, bool, error) {
+			return "last-before-timeout", false, nil
+		})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, "last-before-timeout", val)
+	})
+
+	t.Run("cancellation returns last value and context.Canceled", func(t *testing.T) {
+		t.Parallel()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		calls := 0
+		val, err := pollUntil(ctx, 10*time.Second, func() (string, bool, error) {
+			calls++
+			if calls == 2 {
+				cancel()
+			}
+			return fmt.Sprintf("attempt-%d", calls), false, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, fmt.Sprintf("attempt-%d", calls), val)
+		assert.GreaterOrEqual(t, calls, 2)
+	})
+}
+
+func Test_GetIssueListFromPublishDiagnosticsNotification_DoesNotFailNowOnError(t *testing.T) {
+	t.Parallel()
+
+	recorder := &testsupport.JsonRPCRecorder{}
+	recorder.Record(buildNotification(t, "textDocument/publishDiagnostics", "not-an-object"))
+
+	dummyT := &testing.T{}
+	resCh := make(chan []types.ScanIssue, 1)
+	go func() {
+		defer close(resCh)
+		resCh <- getIssueListFromPublishDiagnosticsNotification(
+			dummyT,
+			recorder,
+			product.ProductCode,
+			types.FilePath(filepath.FromSlash("/tmp/repo")),
+		)
+	}()
+
+	issues, returned := <-resCh
+	require.True(t, returned, "must return instead of calling t.FailNow() inside a child goroutine")
+	assert.Nil(t, issues)
+	assert.True(t, dummyT.Failed())
+}
+
 func Test_WaitForTerminalScanParams(t *testing.T) {
 	t.Parallel()
 
-	folderDir := t.TempDir()
+	folderDir := filepath.FromSlash("/tmp/repo")
 
 	t.Run("fails fast on malformed payload without waiting maxWait", func(t *testing.T) {
 		t.Parallel()
@@ -877,18 +912,22 @@ func Test_WaitForTerminalScanParams(t *testing.T) {
 		assert.Equal(t, int64(1), pollRecorder.polls.Load())
 	})
 
-	t.Run("returns error on timeout", func(t *testing.T) {
+	t.Run("wraps timeout error with product, folder, and deadline context", func(t *testing.T) {
 		t.Parallel()
 
+		maxWait := 15 * time.Millisecond
 		recorder := &testsupport.JsonRPCRecorder{}
-		params, err := waitForTerminalScanParams(t.Context(), recorder, folderDir, product.ProductCode, 15*time.Millisecond, 1)
+		params, err := waitForTerminalScanParams(t.Context(), recorder, folderDir, product.ProductCode, maxWait, 1)
 		require.Error(t, err)
 		assert.Nil(t, params)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.ErrorContains(t, err, "scan did not complete")
 		assert.ErrorContains(t, err, product.ProductCode.ToProductCodename())
+		assert.ErrorContains(t, err, folderDir)
+		assert.ErrorContains(t, err, maxWait.String())
 	})
 
-	t.Run("returns wrapped context error on cancellation", func(t *testing.T) {
+	t.Run("wraps cancellation error with product and folder context", func(t *testing.T) {
 		t.Parallel()
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -900,13 +939,15 @@ func Test_WaitForTerminalScanParams(t *testing.T) {
 		assert.Nil(t, params)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.ErrorContains(t, err, "canceled waiting for scan")
+		assert.ErrorContains(t, err, product.ProductCode.ToProductCodename())
+		assert.ErrorContains(t, err, folderDir)
 	})
 }
 
 func Test_WaitForDeltaDiagnostics(t *testing.T) {
 	t.Parallel()
 
-	folderDir := t.TempDir()
+	folderDir := filepath.FromSlash("/tmp/repo")
 	folderPath := types.FilePath(folderDir)
 
 	t.Run("fails fast on malformed payload without waiting maxWait", func(t *testing.T) {
@@ -916,55 +957,47 @@ func Test_WaitForDeltaDiagnostics(t *testing.T) {
 		recorder.Record(buildNotification(t, "textDocument/publishDiagnostics", "not-an-object"))
 		pollRecorder := newPollTriggeredRecorder(recorder, "textDocument/publishDiagnostics")
 
-		err := waitForDeltaDiagnostics(t.Context(), pollRecorder, product.ProductCode, folderPath, 10*time.Second, func(_ []types.ScanIssue, _ bool) string {
-			return "should not be reached"
+		err := waitForDeltaDiagnostics(t.Context(), pollRecorder, product.ProductCode, folderPath, 10*time.Second, func(_ []types.ScanIssue) string {
+			assert.Fail(t, "check callback must not be invoked on unmarshal error")
+			return ""
 		})
 		require.Error(t, err)
 		assert.ErrorContains(t, err, `failed to unmarshal textDocument/publishDiagnostics params`)
 		assert.Equal(t, int64(1), pollRecorder.polls.Load())
 	})
 
-	t.Run("returns last failure reason on timeout", func(t *testing.T) {
+	t.Run("wraps timeout error with last failure reason", func(t *testing.T) {
 		t.Parallel()
 
+		maxWait := 15 * time.Millisecond
 		recorder := &testsupport.JsonRPCRecorder{}
-		err := waitForDeltaDiagnostics(t.Context(), recorder, product.ProductCode, folderPath, 15*time.Millisecond, func(_ []types.ScanIssue, _ bool) string {
-			return "no diagnostics received for folder yet"
+		err := waitForDeltaDiagnostics(t.Context(), recorder, product.ProductCode, folderPath, maxWait, func(_ []types.ScanIssue) string {
+			return "expected 0 issues, got 2"
 		})
 		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.ErrorContains(t, err, "delta diagnostics condition not satisfied")
-		assert.ErrorContains(t, err, "no diagnostics received for folder yet")
+		assert.ErrorContains(t, err, string(product.ProductCode))
+		assert.ErrorContains(t, err, string(folderPath))
+		assert.ErrorContains(t, err, maxWait.String())
+		assert.ErrorContains(t, err, "expected 0 issues, got 2")
 	})
 
-	t.Run("returns wrapped context error on cancellation", func(t *testing.T) {
+	t.Run("wraps cancellation error with last failure reason", func(t *testing.T) {
 		t.Parallel()
 
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
 		recorder := &testsupport.JsonRPCRecorder{}
-		err := waitForDeltaDiagnostics(ctx, recorder, product.ProductCode, folderPath, 10*time.Second, func(_ []types.ScanIssue, _ bool) string {
+		err := waitForDeltaDiagnostics(ctx, recorder, product.ProductCode, folderPath, 10*time.Second, func(_ []types.ScanIssue) string {
 			return "still waiting"
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.Canceled)
 		assert.ErrorContains(t, err, "canceled waiting for delta diagnostics")
+		assert.ErrorContains(t, err, string(product.ProductCode))
+		assert.ErrorContains(t, err, string(folderPath))
 		assert.ErrorContains(t, err, "(last failure: still waiting)")
 	})
-}
-
-func Test_AssertDeltaNewIssuesInFile_NormalizesExpectedPath(t *testing.T) {
-	t.Parallel()
-
-	recorder := &testsupport.JsonRPCRecorder{}
-	folderDir := t.TempDir()
-	folderPath := types.FilePath(folderDir)
-	newFile := types.FilePath(filepath.Join(folderDir, "vulns.js"))
-
-	recorder.Record(buildDiagnosticsNotification(t, newFile, []types.Diagnostic{makeCodeDiagnostic(newFile, "new-1", true)}))
-	diagRecorder := newPollTriggeredRecorder(recorder, "textDocument/publishDiagnostics")
-
-	uncleanedExpectedPath := folderDir + string(filepath.Separator) + "." + string(filepath.Separator) + "vulns.js"
-	assertDeltaNewIssuesInFile(t, diagRecorder, product.ProductCode, folderPath, uncleanedExpectedPath)
-	assert.Equal(t, int64(1), diagRecorder.polls.Load())
 }
