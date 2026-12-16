@@ -862,9 +862,6 @@ func TestBuildTree_ReadsAgentFixEnabledFromSastSettings(t *testing.T) {
 	}
 }
 
-// TestBuildTree_ReadsOrganizationFromFolderConfig exercises BuildTree wiring that
-// fills FolderData.Organization and OrganizationSetByUser from real folder config,
-// then surfaces them on the Code "disabled at organization" tooltip.
 func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 	cases := []struct {
 		name                string
