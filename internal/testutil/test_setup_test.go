@@ -17,12 +17,17 @@
 package testutil
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/snyk/go-application-framework/pkg/auth"
 	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/snyk/go-application-framework/pkg/mocks"
 	"github.com/snyk/go-application-framework/pkg/workflow"
@@ -57,4 +62,87 @@ func Test_MockAndCaptureWorkflowInvocation_LateSendAfterCleanup_DoesNotPanic(t *
 	})
 
 	require.NotPanics(t, lateInvoke, "a late analytics send arriving after MockAndCaptureWorkflowInvocation's cleanup must not panic the whole test process")
+}
+
+func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
+	var mu sync.Mutex
+	var recorded []string
+	takeRequests := func() []string { mu.Lock(); defer mu.Unlock(); got := recorded; recorded = nil; return got }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		recorded = append(recorded, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	const ambientToken, ambientOrg, ambientBearer, ambientOAuthJSON, machineIDKey = "00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000003", "test-oauth-bearer-token", `{"access_token":"test-oauth-access-token","token_type":"Bearer"}`, "INTERNAL_MACHINE_IDENTITY_STORAGE"
+	builders := []struct {
+		name  string
+		build func(*testing.T) workflow.Engine
+	}{
+		{name: "UnitTest", build: UnitTest},
+		{name: "NewMinimalEngine", build: func(t *testing.T) workflow.Engine {
+			t.Helper()
+			eng, err := NewMinimalEngine()
+			require.NoError(t, err)
+			return eng
+		}},
+	}
+	t.Run("no_outbound_requests_with_ambient_api_and_token", func(t *testing.T) {
+		t.Setenv("SNYK_API", srv.URL)
+		t.Setenv("SNYK_TOKEN", ambientToken)
+		for _, k := range []string{"ORG", "SNYK_CFG_ORG", "INTERNAL_SNYK_CONTRIBUTORS_ENABLED", "SNYK_OAUTH_TOKEN", auth.CONFIG_KEY_OAUTH_TOKEN, machineIDKey} {
+			t.Setenv(k, "")
+			require.NoError(t, os.Unsetenv(k))
+		}
+		t.Run("nil_callback_baseline", func(t *testing.T) {
+			takeRequests()
+			conf := initStandaloneTestPreEngine(t, []string{}, nil).GetConfiguration()
+			assert.Equal(t, srv.URL, conf.GetString(configuration.API_URL))
+			assert.Equal(t, ambientToken, conf.GetString(configuration.AUTHENTICATION_TOKEN))
+			assert.Contains(t, takeRequests(), "GET /rest/self")
+		})
+		for _, tc := range builders {
+			t.Run(tc.name, func(t *testing.T) { takeRequests(); _ = tc.build(t); assert.Empty(t, takeRequests()) })
+		}
+		t.Run("contributors_disabled_without_loopback_redirect", func(t *testing.T) {
+			takeRequests()
+			eng := initStandaloneTestPreEngine(t, []string{}, func(preConf configuration.Configuration) {
+				isolateUnitTestPreConf(preConf)
+				preConf.Set(configuration.API_URL, srv.URL)
+			})
+			assert.Equal(t, srv.URL, eng.GetConfiguration().GetString(configuration.API_URL))
+			assert.Empty(t, takeRequests())
+		})
+	})
+	t.Run("ambient_env_vars_do_not_leak_into_isolated_engines", func(t *testing.T) {
+		for k, v := range map[string]string{"SNYK_API": srv.URL, "SNYK_TOKEN": ambientToken, "ORG": ambientOrg, "SNYK_CFG_ORG": ambientOrg, "SNYK_OAUTH_TOKEN": ambientBearer, auth.CONFIG_KEY_OAUTH_TOKEN: ambientOAuthJSON, machineIDKey: "test-machine-identity", "INTERNAL_SNYK_CONTRIBUTORS_ENABLED": "true"} {
+			t.Setenv(k, v)
+		}
+		for _, tc := range builders {
+			t.Run(tc.name, func(t *testing.T) {
+				takeRequests()
+				conf := tc.build(t).GetConfiguration()
+				assert.Empty(t, takeRequests())
+				assert.Equal(t, unitTestAPIURL, conf.GetString(configuration.API_URL))
+				assert.Equal(t, unitTestToken, conf.GetString(configuration.AUTHENTICATION_TOKEN))
+				assert.Equal(t, unitTestOrg, conf.GetString(configuration.ORGANIZATION))
+				assert.True(t, conf.IsSet(configKeyContributorsEnabled))
+				assert.False(t, conf.GetBool(configKeyContributorsEnabled))
+				assert.Empty(t, conf.GetString(configuration.AUTHENTICATION_BEARER_TOKEN))
+				assert.Empty(t, conf.GetString(auth.CONFIG_KEY_OAUTH_TOKEN))
+				assert.Empty(t, conf.GetString(machineIDKey))
+			})
+		}
+		t.Run("nil_callback_preserves_env", func(t *testing.T) {
+			conf := initStandaloneTestPreEngine(t, []string{}, nil).GetConfiguration()
+			assert.Equal(t, srv.URL, conf.GetString(configuration.API_URL))
+			assert.Equal(t, ambientToken, conf.GetString(configuration.AUTHENTICATION_TOKEN))
+			assert.Equal(t, ambientOrg, conf.GetString(configuration.ORGANIZATION))
+			assert.Equal(t, ambientBearer, conf.GetString(configuration.AUTHENTICATION_BEARER_TOKEN))
+			assert.Equal(t, ambientOAuthJSON, conf.GetString(auth.CONFIG_KEY_OAUTH_TOKEN))
+			assert.Equal(t, "test-machine-identity", conf.GetString(machineIDKey))
+			assert.True(t, conf.GetBool(configKeyContributorsEnabled))
+		})
+	})
 }

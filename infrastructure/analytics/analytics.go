@@ -19,7 +19,6 @@ package analytics
 import (
 	"encoding/json"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -33,8 +32,6 @@ import (
 	"github.com/snyk/snyk-ls/internal/types"
 	"github.com/snyk/snyk-ls/internal/util"
 )
-
-var analyticsMu = sync.RWMutex{} //nolint:gochecknoglobals // process-global analytics mutex
 
 func NewAnalyticsEventParam(interactionType string, err error, path types.FilePath) types.AnalyticsEventParam {
 	status := string(analytics.Success)
@@ -99,13 +96,11 @@ func SendAnalyticsToAPI(engine workflow.Engine, deviceId string, organization st
 	clonedConfig.Set(configuration.FLAG_EXPERIMENTAL, true)
 	clonedConfig.Set(configuration.ORGANIZATION, organization)
 
-	analyticsMu.Lock()
 	_, err = engine.InvokeWithInputAndConfig(
 		localworkflows.WORKFLOWID_REPORT_ANALYTICS,
 		[]workflow.Data{inputData},
 		clonedConfig,
 	)
-	analyticsMu.Unlock()
 
 	// This workflow should fail silently if the endpoint can not be found and write the error to the log.
 	if err != nil {
