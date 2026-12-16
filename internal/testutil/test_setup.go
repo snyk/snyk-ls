@@ -36,7 +36,6 @@ import (
 	"github.com/snyk/code-client-go/pkg/code"
 	"github.com/snyk/code-client-go/pkg/code/sast_contract"
 	"github.com/snyk/go-application-framework/pkg/app"
-	"github.com/snyk/go-application-framework/pkg/auth"
 	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/mocks"
@@ -61,7 +60,6 @@ import (
 func NewMinimalEngine() (workflow.Engine, error) {
 	preConf := configuration.NewWithOpts(configuration.WithAutomaticEnv())
 	preConf.Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_STANDALONE)
-	isolateUnitTestPreConf(preConf)
 	engine := app.CreateAppEngineWithOptions(app.WithConfiguration(preConf))
 	if err := config.InitWorkflows(engine); err != nil {
 		return nil, err
@@ -108,30 +106,10 @@ func SmokeTestWithEngine(t *testing.T, tokenSecretName string, shardEnvVar strin
 	return prepareTestHelper(t, testsupport.SmokeTestEnvVar, tokenSecretName)
 }
 
-const (
-	// unitTestAPIURL points unit tests at a closed port. A unit test must not
-	// depend on the network: reaching the real API makes the result vary with
-	// whatever credentials the host or its proxy supplies.
-	unitTestAPIURL = "http://127.0.0.1:1"
-	unitTestToken  = "00000000-0000-0000-0000-000000000001"
-	unitTestOrg    = "00000000-0000-0000-0000-000000000000"
-
-	// Unexported GAF internal keys cleared/disabled on unit test preConf so
-	// engine.Init() neither inherits host machine credentials nor dials
-	// 127.0.0.1:1 (which adds a 1-2s TCP SYN-retry stall per call on Windows).
-	configKeyContributorsEnabled    = "internal_snyk_contributors_enabled"
-	configKeyMachineIdentityStorage = "INTERNAL_MACHINE_IDENTITY_STORAGE"
-)
-
-func isolateUnitTestPreConf(preConf configuration.Configuration) {
-	preConf.Set(configuration.API_URL, unitTestAPIURL)
-	preConf.Set(configuration.AUTHENTICATION_TOKEN, unitTestToken)
-	preConf.Set(configuration.AUTHENTICATION_BEARER_TOKEN, "")
-	preConf.Set(auth.CONFIG_KEY_OAUTH_TOKEN, "")
-	preConf.Set(configKeyMachineIdentityStorage, "")
-	preConf.Set(configuration.ORGANIZATION, unitTestOrg)
-	preConf.Set(configKeyContributorsEnabled, false)
-}
+// unitTestAPIURL points unit tests at a closed port. A unit test must not
+// depend on the network: reaching the real API makes the result vary with
+// whatever credentials the host or its proxy supplies.
+const unitTestAPIURL = "http://127.0.0.1:1"
 
 func UnitTest(t *testing.T) workflow.Engine {
 	t.Helper()
@@ -139,15 +117,12 @@ func UnitTest(t *testing.T) workflow.Engine {
 	return engine
 }
 
-func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string, configurePreConf func(configuration.Configuration)) workflow.Engine {
+func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string) workflow.Engine {
 	t.Helper()
 	preConf := configuration.NewWithOpts(configuration.WithAutomaticEnv())
 	preConf.Set(types.SettingBinarySearchPaths, binarySearchPaths)
 	preConf.Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_STANDALONE)
 	preConf.PersistInStorage(folderconfig.ConfigMainKey)
-	if configurePreConf != nil {
-		configurePreConf(preConf)
-	}
 	preEngine := app.CreateAppEngineWithOptions(app.WithConfiguration(preConf))
 	if err := config.InitWorkflows(preEngine); err != nil {
 		t.Fatalf("failed to initialize workflows on pre-configured engine: %v", err)
@@ -161,7 +136,7 @@ func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string, confi
 func UnitTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenServiceImpl) {
 	t.Helper()
 	_ = os.Setenv(shellenv.DisableShellEnvLoadingEnvVar, "1") //nolint:usetesting // t.Setenv panics when called from a parallel test (Go 1.25+)
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, isolateUnitTestPreConf))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
@@ -172,13 +147,13 @@ func UnitTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenServiceImpl
 
 	config.SetupLogging(engine, ts, nil)
 	config.UpdateApiEndpointsOnConfig(conf, unitTestAPIURL)
-	ts.SetToken(conf, unitTestToken)
+	ts.SetToken(conf, "00000000-0000-0000-0000-000000000001")
 	types.SetGlobalUser(conf, types.SettingTrustEnabled, false)
 	types.SetGlobalUser(conf, types.SettingAutomaticAuthentication, false)
 	types.SetGlobalUser(conf, types.SettingAuthenticationMethod, string(types.FakeAuthentication))
 	redirectConfigAndDataHome(t, conf, logger)
 	CLIDownloadLockFileCleanUp(t, conf)
-	config.SetOrganization(conf, unitTestOrg)
+	config.SetOrganization(conf, "00000000-0000-0000-0000-000000000000")
 	conf.Set(configuration.ORGANIZATION_SLUG, "test-default-org-slug")
 	conf.Set(code.ConfigurationSastSettings, &sast_contract.SastResponse{SastEnabled: true, LocalCodeEngine: sast_contract.LocalCodeEngine{
 		Enabled: false,
@@ -201,7 +176,7 @@ func RealHTTPTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenService
 	if token == "" {
 		t.Skip("SNYK_TOKEN is not set; real-HTTP test requires credentials")
 	}
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, nil))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
@@ -311,7 +286,7 @@ func prepareTestHelper(t *testing.T, envVar string, tokenSecretName string) (wor
 		t.SkipNow()
 	}
 
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, nil))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
