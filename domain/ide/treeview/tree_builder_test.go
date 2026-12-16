@@ -894,6 +894,8 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			wantNotSourcePhrase: "auto-selected",
 		},
 		{
+			// OrgSetByUser=true with empty PreferredOrg means the user opted out of auto-org
+			// and uses the global org setting, so "chosen in settings" is intentional.
 			name:                "organization chosen in settings falling back to global org",
 			autoDeterminedOrg:   "folder-auto-org",
 			globalOrg:           "00000000-0000-0000-0000-000000000088",
