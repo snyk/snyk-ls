@@ -17,12 +17,16 @@
 package testutil
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/snyk/go-application-framework/pkg/auth"
 	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/snyk/go-application-framework/pkg/mocks"
 	"github.com/snyk/go-application-framework/pkg/workflow"
@@ -57,4 +61,34 @@ func Test_MockAndCaptureWorkflowInvocation_LateSendAfterCleanup_DoesNotPanic(t *
 	})
 
 	require.NotPanics(t, lateInvoke, "a late analytics send arriving after MockAndCaptureWorkflowInvocation's cleanup must not panic the whole test process")
+}
+
+func Test_UnitTest_MakesNoAPIRequestsDuringInit(t *testing.T) {
+	var requestCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("SNYK_API", srv.URL)
+	t.Setenv("SNYK_TOKEN", "00000000-0000-0000-0000-000000000002")
+	t.Setenv("SNYK_OAUTH_TOKEN", "test-oauth-bearer-token")
+	t.Setenv(auth.CONFIG_KEY_OAUTH_TOKEN, `{"access_token":"test-oauth-access-token","token_type":"Bearer"}`)
+	t.Setenv(configKeyMachineIdentityStorage, "test-machine-identity")
+
+	eng := UnitTest(t)
+	assert.Equal(t, int32(0), requestCount.Load(), "UnitTest should not make any API requests during initialization")
+	conf := eng.GetConfiguration()
+	assert.Empty(t, conf.GetString(configuration.AUTHENTICATION_BEARER_TOKEN))
+	assert.Empty(t, conf.GetString(auth.CONFIG_KEY_OAUTH_TOKEN))
+	assert.Empty(t, conf.GetString(configKeyMachineIdentityStorage))
+
+	minEng, err := NewMinimalEngine()
+	require.NoError(t, err)
+	assert.Equal(t, int32(0), requestCount.Load(), "NewMinimalEngine should not make any API requests during initialization")
+	minConf := minEng.GetConfiguration()
+	assert.Empty(t, minConf.GetString(configuration.AUTHENTICATION_BEARER_TOKEN))
+	assert.Empty(t, minConf.GetString(auth.CONFIG_KEY_OAUTH_TOKEN))
+	assert.Empty(t, minConf.GetString(configKeyMachineIdentityStorage))
 }
