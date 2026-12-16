@@ -484,7 +484,6 @@ func Test_AssertDeltaNewIssuesInFile_WaitsForPass2Diagnostics(t *testing.T) {
 	t.Parallel()
 
 	fix := setupDeltaPass1(t, true)
-	// Partial Pass 2: vulns.js (IsNew=true) + $/snyk.scan #2 arrive before app.js clearing notification.
 	fix.recorder.Record(buildDiagnosticsNotification(t, fix.newFile, []types.Diagnostic{makeCodeDiagnostic(fix.newFile, "new-1", true)}))
 	fix.recorder.Record(buildScanNotification(t, product.ProductCode, fix.folderPath, types.Success, "", types.DeltaStatus{}))
 
@@ -581,7 +580,6 @@ func Test_CheckForDeltaScanParams_NoNewIssuesFound_ReorderedByClient(t *testing.
 	t.Parallel()
 
 	fix := setupDeltaPass1(t, false)
-	// Pass 2 $/snyk.scan arrives BEFORE Pass 2 clearing diagnostics.
 	fix.recorder.Record(buildScanNotification(t, product.ProductCode, fix.folderPath, types.Success, "", types.DeltaStatus{}))
 
 	checkForDeltaScanParams(t, fix.recorder, fix.folderDir, product.ProductCode)
@@ -604,7 +602,6 @@ func Test_AssertDeltaNoNewIssues_AllowsZeroBaselineNotifications(t *testing.T) {
 	folderPath := types.FilePath(folderDir)
 	unrelatedFile := types.FilePath(filepath.Join(t.TempDir(), "other.js"))
 
-	// Unrelated folder diagnostics plus $/snyk.scan #1 and #2 completed with zero publishDiagnostics for folderPath.
 	recorder.Record(buildDiagnosticsNotification(t, unrelatedFile, []types.Diagnostic{makeCodeDiagnostic(unrelatedFile, "other-1", false)}))
 	recorder.Record(buildScanNotification(t, product.ProductCode, folderPath, types.Success, "", types.DeltaStatus{}))
 	recorder.Record(buildScanNotification(t, product.ProductCode, folderPath, types.Success, "", types.DeltaStatus{}))

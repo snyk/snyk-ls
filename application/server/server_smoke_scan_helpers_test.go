@@ -48,21 +48,17 @@ func checkForScanParams(t *testing.T, jsonRPCRecorder notificationFinder, cloneT
 	checkForScanParamsWithMaxWait(t, jsonRPCRecorder, cloneTargetDir, p, defaultScanParamsTimeout)
 }
 
-// checkForDeltaScanParams waits for both terminal $/snyk.scan notifications emitted by a
-// delta-enabled folder scan (Pass 1 WorkingDirectory fail-open + Pass 2 Reference delta).
-// Requires SettingScanNetNew=true on the folder/global configuration.
+// Delta scans emit two terminal $/snyk.scan notifications when SettingScanNetNew is true. Pass 1 scans WorkingDirectory and Pass 2 scans Reference.
 func checkForDeltaScanParams(t *testing.T, jsonRPCRecorder notificationFinder, cloneTargetDir string, p product.Product) {
 	t.Helper()
 	checkForCompletedScanParams(t, jsonRPCRecorder, cloneTargetDir, p, defaultScanParamsTimeout, 2)
 }
 
-// isTransientScanError reports whether the error message matches a known transient backend
-// error that should not count as a test failure (rate-limits, temporary unavailability, etc.).
 func isTransientScanError(errMsg string) bool {
 	for _, pat := range []string{
 		"Client request cannot be processed",
 		"Too Many Requests",
-		`"429"`, // HTTP 429 embedded in error strings, e.g.: unexpected response status "429"
+		`"429"`, // Quoted so it matches HTTP status "429" without hitting ports or IDs.
 	} {
 		if strings.Contains(errMsg, pat) {
 			return true
@@ -173,9 +169,6 @@ func waitForTerminalScanParams(
 	return nil, err
 }
 
-// findTerminalScanParams returns the first non-Success terminal $/snyk.scan notification so
-// Pass 1 failures fail fast without waiting for Pass 2, or the Nth Success notification once
-// requiredSuccessScans have arrived.
 func findTerminalScanParams(
 	jsonRPCRecorder notificationFinder,
 	expectedFolderKey types.FilePath,
@@ -240,8 +233,6 @@ func getPublishedProductIssuesForFolder(
 	p product.Product,
 	folderPath types.FilePath,
 ) ([]types.ScanIssue, error) {
-	// A publishDiagnostics notification replaces, not adds to, the previously published
-	// diagnostics for its URI (LSP spec) — only the latest notification per URI counts.
 	latestByURI := make(map[sglsp.DocumentURI]types.PublishDiagnosticsParams)
 
 	notifications := recorder.FindNotificationsByMethod("textDocument/publishDiagnostics")
@@ -269,7 +260,7 @@ func getPublishedProductIssuesForFolder(
 	return issues, nil
 }
 
-// assert.NoError is intentional (not require.NoError): require.Eventually runs this on a child goroutine where t.FailNow() is unsafe.
+// Use assert.NoError instead of require.NoError because require.Eventually calls this helper from a child goroutine where t.FailNow is unsafe.
 func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) []types.ScanIssue {
 	t.Helper()
 	issues, err := getPublishedProductIssuesForFolder(jsonRPCRecorder, p, folderPath)
@@ -279,9 +270,7 @@ func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorde
 	return issues
 }
 
-// deltaDiagnosticsDrainTimeout bounds waiting for in-flight publishDiagnostics notifications
-// to be recorded after $/snyk.scan arrives, since jrpc2.Client.accept dispatches incoming
-// frames from per-message goroutines that race on c.mu, allowing out-of-order recording.
+// jrpc2.Client.accept dispatches frames on per-message goroutines that race on c.mu, so publishDiagnostics can land after $/snyk.scan.
 const deltaDiagnosticsDrainTimeout = 10 * time.Second
 
 func waitForDeltaDiagnostics(
@@ -316,8 +305,6 @@ func waitForDeltaDiagnostics(
 	return err
 }
 
-// assertDeltaNewIssuesInFile waits for delta-enriched diagnostics to drain and asserts that
-// all remaining issues are marked IsNew and reported only for the expected file path.
 func assertDeltaNewIssuesInFile(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath, expectedNewIssuePath string) {
 	t.Helper()
 	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(currentIssues []types.ScanIssue) string {
@@ -355,11 +342,8 @@ func deltaNewIssuesFailureMessage(issues []types.ScanIssue, expectedPath string)
 	return ""
 }
 
-// assertDeltaNoNewIssues waits for published diagnostics for p in folderPath to be empty.
-// Accepting zero publishDiagnostics notifications is required when Pass 1 finds zero issues
-// (such as JavaGoof), while baseline-vuln fixtures wait for Pass 2 clears to drain. Note
-// that a negative notification-only check cannot catch a Pass 2 diagnostic still in flight
-// behind $/snyk.scan #2.
+// Folder.FilterAndPublishDiagnostics omits publishDiagnostics notifications when Pass 1 finds zero issues,
+// so an empty publishDiagnostics stream must pass. This cannot catch a Pass 2 diagnostic still in flight behind $/snyk.scan.
 func assertDeltaNoNewIssues(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) {
 	t.Helper()
 	err := waitForDeltaDiagnostics(t.Context(), jsonRPCRecorder, p, folderPath, deltaDiagnosticsDrainTimeout, func(issueList []types.ScanIssue) string {
