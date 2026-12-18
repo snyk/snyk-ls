@@ -261,8 +261,10 @@ func getPublishedProductIssuesForFolder(
 }
 
 // Use assert.NoError instead of require.NoError because require.Eventually calls this helper from a child goroutine where t.FailNow is unsafe.
-func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) []types.ScanIssue {
-	t.Helper()
+func getIssueListFromPublishDiagnosticsNotification(t assert.TestingT, jsonRPCRecorder notificationFinder, p product.Product, folderPath types.FilePath) []types.ScanIssue {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
 	issues, err := getPublishedProductIssuesForFolder(jsonRPCRecorder, p, folderPath)
 	if !assert.NoError(t, err) {
 		return nil
