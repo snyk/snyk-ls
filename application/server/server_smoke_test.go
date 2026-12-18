@@ -933,124 +933,6 @@ func waitUntilDeltaScanComplete(t *testing.T, agg scanstates.Aggregator, maxWait
 	}
 }
 
-func checkForScanParams(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, cloneTargetDir string, p product.Product) {
-	t.Helper()
-	checkForScanParamsWithMaxWait(t, jsonRPCRecorder, cloneTargetDir, p, 5*time.Minute)
-}
-
-// isTransientScanError reports whether the error message matches a known transient backend
-// error that should not count as a test failure (rate-limits, temporary unavailability, etc.).
-func isTransientScanError(errMsg string) bool {
-	for _, pat := range []string{
-		"Client request cannot be processed",
-		"Too Many Requests",
-		`"429"`, // HTTP 429 embedded in error strings, e.g.: unexpected response status "429"
-	} {
-		if strings.Contains(errMsg, pat) {
-			return true
-		}
-	}
-	return false
-}
-
-func checkForScanParamsWithMaxWait(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, cloneTargetDir string, p product.Product, maxWait time.Duration) {
-	t.Helper()
-	var notifications []jrpc2.Request
-	var finalScanParams *types.SnykScanParams
-	expectedFolderKey := types.PathKey(types.FilePath(cloneTargetDir))
-
-	// Wait for scan to complete (success or error). Callers pass maxWait (e.g. monorepoRealScanPhaseMaxWait for large fixtures).
-	require.Eventually(t, func() bool {
-		notifications = jsonRPCRecorder.FindNotificationsByMethod("$/snyk.scan")
-		for _, n := range notifications {
-			var scanParams types.SnykScanParams
-			_ = n.UnmarshalParams(&scanParams)
-			if scanParams.Product != p.ToProductCodename() ||
-				types.PathKey(scanParams.FolderPath) != expectedFolderKey ||
-				scanParams.Status == types.InProgress {
-				continue
-			}
-			finalScanParams = &scanParams
-			return true
-		}
-		return false
-	}, maxWait, time.Millisecond,
-		"Scan did not complete for product %s in folder %s", p.ToProductCodename(), cloneTargetDir)
-
-	require.NotNil(t, finalScanParams, "No scan notification received for product %s in folder %s", p.ToProductCodename(), cloneTargetDir)
-	if finalScanParams.Status == types.ErrorStatus {
-		errMsg := ""
-		if finalScanParams.PresentableError != nil {
-			errMsg = finalScanParams.PresentableError.ErrorMessage
-		}
-		if isTransientScanError(errMsg) {
-			t.Skipf("skipping: transient API error during %s scan in %s: %s",
-				finalScanParams.Product, finalScanParams.FolderPath, errMsg)
-		}
-		require.NotEqual(t, types.ErrorStatus, finalScanParams.Status,
-			"Scan failed - Product: %s, Folder: %s, Error: %w",
-			finalScanParams.Product, finalScanParams.FolderPath, finalScanParams.PresentableError)
-	}
-	require.Equal(t, types.Success, finalScanParams.Status,
-		"Unexpected scan status: %s", finalScanParams.Status)
-}
-
-func getIssueListFromPublishDiagnosticsNotification(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, p product.Product, folderPath types.FilePath) []types.ScanIssue {
-	t.Helper()
-
-	// A publishDiagnostics notification replaces, not adds to, the previously published
-	// diagnostics for its URI (LSP spec) — only the latest notification per URI counts.
-	latestByURI := make(map[sglsp.DocumentURI]types.PublishDiagnosticsParams)
-	notifications := jsonRPCRecorder.FindNotificationsByMethod("textDocument/publishDiagnostics")
-	for _, n := range notifications {
-		diagnosticsParams := types.PublishDiagnosticsParams{}
-		_ = n.UnmarshalParams(&diagnosticsParams)
-		latestByURI[diagnosticsParams.URI] = diagnosticsParams
-	}
-
-	var issueList []types.ScanIssue
-	for _, diagnosticsParams := range latestByURI {
-		for _, diagnostic := range diagnosticsParams.Diagnostics {
-			diagnosticCode, ok := diagnostic.Code.(string)
-			if ok && diagnosticCode == "Snyk Error" {
-				continue
-			}
-			if diagnostic.Source != string(p) || !uri.FolderContains(folderPath, uri.PathFromUri(diagnosticsParams.URI)) {
-				continue
-			}
-
-			issueList = append(issueList, diagnostic.Data)
-		}
-	}
-	return issueList
-}
-
-// assertDeltaNewIssuesInFile waits for delta issues to be published and asserts that
-// new issues are only reported for the expected file path. Fails fast if diagnostics
-// arrive without any IsNew=true issues instead of waiting for the full timeout.
-func assertDeltaNewIssuesInFile(t *testing.T, jsonRPCRecorder *testsupport.JsonRPCRecorder, folderPath types.FilePath, expectedNewIssuePath string) {
-	t.Helper()
-	assert.Eventually(t, func() bool {
-		currentIssues := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductCode, folderPath)
-		if len(currentIssues) == 0 {
-			return false
-		}
-		hasNewIssue := false
-		for _, issue := range currentIssues {
-			if issue.IsNew {
-				hasNewIssue = true
-				issuePath := filepath.Clean(string(issue.FilePath))
-				assert.Equal(t, expectedNewIssuePath, issuePath, "new issue filepath")
-			}
-		}
-		if !hasNewIssue {
-			assert.Fail(t, "diagnostics received but no issues with IsNew=true")
-			return true
-		}
-		return hasNewIssue
-	}, maxIntegTestDuration, time.Millisecond)
-}
-
 func checkAutofixDiffs(t *testing.T, engine workflow.Engine, issueList []types.ScanIssue, loc server.Local, recorder *testsupport.JsonRPCRecorder) {
 	t.Helper()
 	if isNotStandardRegion(engine) {
@@ -1533,9 +1415,9 @@ func Test_SmokeSnykCodeDelta_NewVulns(t *testing.T) {
 	waitForScan(t, cloneTargetDirString, engine)
 
 	waitForDeltaScan(t, scanAggregator)
-	checkForScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
+	checkForDeltaScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
 	newVulnFilePath := filepath.Clean(filepath.Join(cloneTargetDirString, fileWithNewVulns))
-	assertDeltaNewIssuesInFile(t, jsonRPCRecorder, cloneTargetDir, newVulnFilePath)
+	assertDeltaNewIssuesInFile(t, jsonRPCRecorder, product.ProductCode, cloneTargetDir, newVulnFilePath)
 }
 
 func Test_SmokeSnykCodeDelta_NoNewIssuesFound(t *testing.T) {
@@ -1560,10 +1442,8 @@ func Test_SmokeSnykCodeDelta_NoNewIssuesFound(t *testing.T) {
 	waitForScan(t, cloneTargetDirString, engine)
 
 	waitForDeltaScan(t, scanAggregator)
-	checkForScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
-	issueList := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductCode, cloneTargetDir)
-
-	assert.Equal(t, 0, len(issueList), "no issues expected, as delta and no new change")
+	checkForDeltaScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
+	assertDeltaNoNewIssues(t, jsonRPCRecorder, product.ProductCode, cloneTargetDir)
 }
 
 func Test_SmokeSnykCodeDelta_NoNewIssuesFound_JavaGoof(t *testing.T) {
@@ -1590,10 +1470,8 @@ func Test_SmokeSnykCodeDelta_NoNewIssuesFound_JavaGoof(t *testing.T) {
 	waitForScan(t, cloneTargetDirString, engine)
 
 	waitForDeltaScan(t, scanAggregator)
-	checkForScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
-	issueList := getIssueListFromPublishDiagnosticsNotification(t, jsonRPCRecorder, product.ProductCode, cloneTargetDir)
-
-	assert.Equal(t, 0, len(issueList), "no issues expected, as delta and no new change")
+	checkForDeltaScanParams(t, jsonRPCRecorder, cloneTargetDirString, product.ProductCode)
+	assertDeltaNoNewIssues(t, jsonRPCRecorder, product.ProductCode, cloneTargetDir)
 }
 
 // Test_SmokeSnykCodeDelta_SubfolderWorkspace verifies that delta findings work correctly
@@ -1641,10 +1519,10 @@ app.get('/unique_subfolder_test', function(req, res) {
 
 	// Verify scan completed successfully — before the fix, this would fail with
 	// "repository not found" or a missing delta reference
-	checkForScanParams(t, jsonRPCRecorder, subfolder, product.ProductCode)
+	checkForDeltaScanParams(t, jsonRPCRecorder, subfolder, product.ProductCode)
 
 	newVulnFilePath := filepath.Clean(filepath.Join(subfolder, "vulns.js"))
-	assertDeltaNewIssuesInFile(t, jsonRPCRecorder, subfolderPath, newVulnFilePath)
+	assertDeltaNewIssuesInFile(t, jsonRPCRecorder, product.ProductCode, subfolderPath, newVulnFilePath)
 }
 
 // Note: t.Parallel() omitted — the unmanaged CLI scan (--unmanaged for C/C++ repos)
