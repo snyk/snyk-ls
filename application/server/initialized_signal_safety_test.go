@@ -83,7 +83,7 @@ func Test_initializedHandler_FiresSignalWhenDepResolutionPanicsBeforeGoroutineLa
 		close(waiterReturned)
 	}()
 
-	h := initializedHandler(conf, engine, nil, &backgroundInit{})
+	h := initializedHandler(conf, engine, nil, t.Context(), &backgroundInit{}, &backgroundTasks{})
 
 	// Invoke the handler and recover the missing-dep panic, exactly as jrpc2/withContext
 	// do in production — the server must survive it.

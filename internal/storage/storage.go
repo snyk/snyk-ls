@@ -40,7 +40,7 @@ type StorageWithCallbacks interface {
 	RegisterCallback(key string, callback StorageCallbackFunc)
 	UnRegisterCallback(key string)
 	KeysByPrefix(prefix string) ([]string, error)
-	WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration)
+	WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) <-chan struct{}
 }
 
 type storage struct {
@@ -72,9 +72,15 @@ func (s *storage) Refresh(config configuration.Configuration, key string) error 
 	return nil
 }
 
-func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) {
+func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if ctx.Err() != nil {
+		close(done)
+		return done
+	}
 	s.rememberCurrentValues()
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -82,10 +88,14 @@ func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interv
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				s.runCallbacksForWritesByOtherProcesses()
 			}
 		}
 	}()
+	return done
 }
 
 func (s *storage) rememberCurrentValues() {
