@@ -1349,7 +1349,6 @@ func shutdown(ctx context.Context, conf configuration.Configuration, progressSto
 		}
 	}
 
-	treeEmitter.Dispose()
 	// Cancel the server-lifetime scan context so that any in-flight workspace scan
 	// goroutines exit cleanly. This happens BEFORE the progress listener is stopped:
 	// scanners write to the progress channel unguarded, so a live scan whose reader
@@ -1366,6 +1365,7 @@ func shutdown(ctx context.Context, conf configuration.Configuration, progressSto
 			}
 		}
 	}
+	treeEmitter.Dispose()
 	// Non-blocking: if initialize was never called the listener goroutine was
 	// never started, so no one reads the channel. A second shutdown call (e.g.
 	// from t.Cleanup after an explicit shutdown in the test body) must not block.

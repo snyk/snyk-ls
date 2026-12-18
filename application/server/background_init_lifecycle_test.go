@@ -36,10 +36,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/creachadair/jrpc2"
 	"github.com/creachadair/jrpc2/server"
 	sglsp "github.com/sourcegraph/go-lsp"
 	"github.com/stretchr/testify/require"
@@ -60,15 +62,16 @@ import (
 // until something cancels it.
 type lifecycleScanner struct {
 	*scanner.TestScanner
-	blockInit      bool
-	initStarted    chan struct{}
-	release        chan struct{}
-	startOnce      sync.Once
-	scanStarted    chan struct{}
-	scanStartOnce  sync.Once
-	scanCanceled   chan struct{}
-	scanCancelOnce sync.Once
-	allowScanExit  chan struct{}
+	blockInit       bool
+	initStarted     chan struct{}
+	release         chan struct{}
+	startOnce       sync.Once
+	scanStarted     chan struct{}
+	scanStartOnce   sync.Once
+	scanCanceled    chan struct{}
+	scanCancelOnce  sync.Once
+	allowPostAction chan struct{}
+	allowScanExit   chan struct{}
 
 	mu           sync.Mutex
 	initCtx      context.Context
@@ -79,13 +82,14 @@ type lifecycleScanner struct {
 
 func newLifecycleScanner() *lifecycleScanner {
 	return &lifecycleScanner{
-		TestScanner:   scanner.NewTestScanner(),
-		blockInit:     true,
-		initStarted:   make(chan struct{}),
-		release:       make(chan struct{}),
-		scanStarted:   make(chan struct{}),
-		scanCanceled:  make(chan struct{}),
-		allowScanExit: make(chan struct{}),
+		TestScanner:     scanner.NewTestScanner(),
+		blockInit:       true,
+		initStarted:     make(chan struct{}),
+		release:         make(chan struct{}),
+		scanStarted:     make(chan struct{}),
+		scanCanceled:    make(chan struct{}),
+		allowPostAction: make(chan struct{}),
+		allowScanExit:   make(chan struct{}),
 	}
 }
 
@@ -109,7 +113,7 @@ func (s *lifecycleScanner) Init(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (s *lifecycleScanner) Scan(ctx context.Context, _ types.FilePath, _ types.ScanResultProcessor, _ types.PostAction) {
+func (s *lifecycleScanner) Scan(ctx context.Context, _ types.FilePath, _ types.ScanResultProcessor, postAction types.PostAction) {
 	s.mu.Lock()
 	s.scanCtx = ctx
 	s.mu.Unlock()
@@ -119,7 +123,20 @@ func (s *lifecycleScanner) Scan(ctx context.Context, _ types.FilePath, _ types.S
 	case <-ctx.Done():
 		s.scanCancelOnce.Do(func() { close(s.scanCanceled) })
 	case <-s.release:
+		return
 	case <-time.After(60 * time.Second):
+		return
+	}
+
+	select {
+	case <-s.allowPostAction:
+		if postAction != nil {
+			postAction()
+		}
+	case <-s.release:
+		return
+	case <-time.After(60 * time.Second):
+		return
 	}
 
 	select {
@@ -252,7 +269,7 @@ func Test_BackgroundInit_PanicRecovered_ServerSurvives_SignalFires(t *testing.T)
 	require.NotEmpty(t, html)
 }
 
-func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, sc *lifecycleScanner, scanLabel string) {
+func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, recorder *testsupport.JsonRPCRecorder, sc *lifecycleScanner, scanLabel string) {
 	t.Helper()
 
 	testsupport.RequireEventuallyClosed(t, sc.scanStarted, 5*time.Second, time.Millisecond, "%s never started", scanLabel)
@@ -260,6 +277,11 @@ func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, sc *life
 	scanCtx := sc.getScanCtx()
 	require.NotNil(t, scanCtx)
 	require.NoError(t, scanCtx.Err())
+
+	require.Eventually(t, func() bool {
+		return len(recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
+	}, 5*time.Second, 10*time.Millisecond, "pre-shutdown $/snyk.treeView notification never arrived before %s", scanLabel)
+	recorder.ClearNotificationsByMethod("$/snyk.treeView")
 
 	shutdownDone := make(chan struct{})
 	var shutdownErr error
@@ -274,6 +296,26 @@ func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, sc *life
 	case <-shutdownDone:
 		t.Fatalf("shutdown returned while %s was still exiting", scanLabel)
 	case <-time.After(20 * time.Millisecond):
+	}
+	require.False(t, sc.getScanReturned())
+
+	require.Empty(t, recorder.FindNotificationsByMethod("$/snyk.treeView"), "no $/snyk.treeView notification should arrive before postScanAction runs")
+	close(sc.allowPostAction)
+
+	var notifications []jrpc2.Request
+	require.Eventually(t, func() bool {
+		notifications = recorder.FindNotificationsByMethod("$/snyk.treeView")
+		return len(notifications) > 0
+	}, 2*time.Second, 10*time.Millisecond, "postScanAction $/snyk.treeView notification was not delivered while %s was unwinding", scanLabel)
+
+	var tv types.TreeView
+	require.NoError(t, json.Unmarshal([]byte(notifications[len(notifications)-1].ParamString()), &tv))
+	require.NotEmpty(t, tv.TreeViewHtml)
+
+	select {
+	case <-shutdownDone:
+		t.Fatalf("shutdown returned before %s exited", scanLabel)
+	default:
 	}
 	require.False(t, sc.getScanReturned())
 
@@ -294,7 +336,7 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 	sc.blockInit = false
 	defer close(sc.release)
 
-	loc, _, deps := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
+	loc, recorder, deps := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
 	ws := workspace.New(
 		conf, engine.GetLogger(), performance.NewInstrumentor(), sc,
 		deps.HoverService, deps.ScanNotifier, deps.Notifier, deps.ScanPersister,
@@ -311,6 +353,11 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 		return conf.GetBool(types.SettingIsLspInitialized)
 	}, 5*time.Second, 10*time.Millisecond)
 
+	require.Eventually(t, func() bool {
+		return len(recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
+	}, 5*time.Second, 10*time.Millisecond)
+	recorder.ClearNotificationsByMethod("$/snyk.treeView")
+
 	folderDir := t.TempDir()
 	_, err = loc.Client.Call(t.Context(), "workspace/didChangeWorkspaceFolders", types.DidChangeWorkspaceFoldersParams{
 		Event: types.WorkspaceFoldersChangeEvent{
@@ -321,7 +368,7 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assertShutdownCancelsAndAwaitsScan(t, loc, sc, "workspace folder scan")
+	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "workspace folder scan")
 }
 
 func Test_Shutdown_CancelsAndAwaitsInitialWorkspaceScan(t *testing.T) {
@@ -332,7 +379,7 @@ func Test_Shutdown_CancelsAndAwaitsInitialWorkspaceScan(t *testing.T) {
 	sc.blockInit = false
 	defer close(sc.release)
 
-	loc, _, _ := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
+	loc, recorder, _ := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
 
 	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 1))
 	require.NoError(t, err)
@@ -343,7 +390,7 @@ func Test_Shutdown_CancelsAndAwaitsInitialWorkspaceScan(t *testing.T) {
 		return conf.GetBool(types.SettingIsLspInitialized)
 	}, 5*time.Second, 10*time.Millisecond)
 
-	assertShutdownCancelsAndAwaitsScan(t, loc, sc, "initial workspace scan")
+	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "initial workspace scan")
 }
 
 func Test_BackgroundTasks_AfterWait_DoesNotRunOrPanic(t *testing.T) {
