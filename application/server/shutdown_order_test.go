@@ -50,7 +50,7 @@ func Test_Shutdown_CancelsScansBeforeStoppingProgressListener(t *testing.T) {
 		listenerStoppedFirst = len(progressStopChan) > 0
 	}
 
-	require.NoError(t, shutdown(ctx, progressStopChan, scanCancel, nil, &backgroundInit{}))
+	require.NoError(t, shutdown(ctx, engine.GetConfiguration(), progressStopChan, scanCancel, nil, &backgroundInit{}, &backgroundTasks{}))
 
 	require.True(t, scanCanceled, "shutdown must cancel the scan context")
 	assert.False(t, listenerStoppedFirst,
