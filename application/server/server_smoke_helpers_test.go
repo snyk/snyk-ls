@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -866,18 +867,34 @@ func Test_PollUntil(t *testing.T) {
 	})
 }
 
+var _ assert.TestingT = (*recordingTestingT)(nil)
+
+type recordingTestingT struct {
+	failNowCalled bool
+	messages      []string
+}
+
+func (r *recordingTestingT) Errorf(format string, args ...any) {
+	r.messages = append(r.messages, fmt.Sprintf(format, args...))
+}
+
+func (r *recordingTestingT) FailNow() {
+	r.failNowCalled = true
+	runtime.Goexit()
+}
+
 func Test_GetIssueListFromPublishDiagnosticsNotification_DoesNotFailNowOnError(t *testing.T) {
 	t.Parallel()
 
 	recorder := &testsupport.JsonRPCRecorder{}
 	recorder.Record(buildNotification(t, "textDocument/publishDiagnostics", "not-an-object"))
 
-	dummyT := &testing.T{}
+	fakeT := &recordingTestingT{}
 	resCh := make(chan []types.ScanIssue, 1)
 	go func() {
 		defer close(resCh)
 		resCh <- getIssueListFromPublishDiagnosticsNotification(
-			dummyT,
+			fakeT,
 			recorder,
 			product.ProductCode,
 			types.FilePath(filepath.FromSlash("/tmp/repo")),
@@ -886,8 +903,10 @@ func Test_GetIssueListFromPublishDiagnosticsNotification_DoesNotFailNowOnError(t
 
 	issues, returned := <-resCh
 	require.True(t, returned, "must return instead of calling t.FailNow() inside a child goroutine")
+	assert.False(t, fakeT.failNowCalled)
 	assert.Nil(t, issues)
-	assert.True(t, dummyT.Failed())
+	require.Len(t, fakeT.messages, 1)
+	assert.Contains(t, fakeT.messages[0], "failed to unmarshal textDocument/publishDiagnostics params")
 }
 
 func Test_WaitForTerminalScanParams(t *testing.T) {
