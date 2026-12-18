@@ -125,8 +125,11 @@ func Test_WatchFileForWritesByOtherProcesses_FiresCallbackForValuesWrittenByAnot
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	done := watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
+		testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit")
+	})
 
 	require.NoError(t, other.Set(key, "external"))
 
@@ -142,6 +145,15 @@ func Test_WatchFileForWritesByOtherProcesses_FiresCallbackForValuesWrittenByAnot
 		t.Fatalf("unexpected callback with value %v", value)
 	case <-time.After(100 * time.Millisecond):
 	}
+
+	select {
+	case <-done:
+		t.Fatal("watcher goroutine exited before context cancellation")
+	default:
+	}
+
+	cancel()
+	testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit after context cancellation")
 }
 
 func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(t *testing.T) {
@@ -155,8 +167,11 @@ func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(
 	watcher.RegisterCallback(key, func(_ string, value any) { received <- value })
 
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	done := watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
+		testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit")
+	})
 
 	select {
 	case value := <-received:
@@ -170,6 +185,33 @@ func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(
 
 	value := testsupport.RequireEventuallyReceive(t, received, 5*time.Second, time.Millisecond, "callback was not called for the external change")
 	assert.Equal(t, "external", value)
+}
+
+func Test_WatchFileForWritesByOtherProcesses_CanceledContextReturnsClosedChannel(t *testing.T) {
+	file := filepath.Join(t.TempDir(), testsupport.PathSafeTestName(t))
+	require.NoError(t, os.WriteFile(file, []byte(`{"token":"existing"}`), 0o644))
+
+	watcher, err := NewStorageWithCallbacks(WithStorageFile(file))
+	require.NoError(t, err)
+	watcher.RegisterCallback("token", func(_ string, _ any) {})
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	done := watcher.WatchFileForWritesByOtherProcesses(canceledCtx, 10*time.Millisecond)
+
+	select {
+	case _, ok := <-done:
+		require.False(t, ok, "done channel must be closed immediately for a canceled context")
+	default:
+		t.Fatal("expected done channel to be closed immediately for a canceled context")
+	}
+
+	s := watcher.(*storage)
+	s.mutex.RLock()
+	_, remembered := s.valuesKnownToThisProcess["token"]
+	s.mutex.RUnlock()
+	assert.False(t, remembered, "rememberCurrentValues must not run when context is already canceled")
 }
 
 func Test_ParallelFileLocking(t *testing.T) {

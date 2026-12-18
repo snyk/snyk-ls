@@ -17,12 +17,15 @@
 package workspace
 
 import (
+	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-git/go-git/v5"
 	"github.com/golang/mock/gomock"
 	"github.com/google/uuid"
 	"github.com/puzpuzpuz/xsync/v3"
@@ -50,6 +53,7 @@ import (
 	"github.com/snyk/snyk-ls/internal/notification"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
 	"github.com/snyk/snyk-ls/internal/product"
+	"github.com/snyk/snyk-ls/internal/storage"
 	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
@@ -2004,4 +2008,83 @@ func TestFolder_FilterSeverity_FolderOverrideWinsOverGlobal(t *testing.T) {
 		featureflag.NewFakeService(), resolver, engine)
 
 	assert.Equal(t, types.NewSeverityFilter(true, true, true, false), f.FilterSeverity())
+}
+
+func Test_Folder_ScanFolder_CanceledContextSkipsScanAndStorage(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+
+	repoDir := t.TempDir()
+	_, err := git.PlainInit(repoDir, false)
+	require.NoError(t, err)
+
+	storageFile := filepath.Join(t.TempDir(), "ls-config-test")
+	s, err := storage.NewStorageWithCallbacks(storage.WithStorageFile(storageFile))
+	require.NoError(t, err)
+	conf.SetStorage(s)
+
+	sc := scanner.NewTestScanner()
+	f := NewFolder(
+		conf, engine.GetLogger(), types.FilePath(repoDir), "test", sc,
+		hover.NewFakeHoverService(), scanner.NewMockScanNotifier(), notification.NewMockNotifier(),
+		persistence.NewNopScanPersister(), scanstates.NewNoopStateAggregator(),
+		featureflag.NewFakeService(), defaultResolver(engine), engine,
+	)
+
+	require.True(t, f.IsTrusted())
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	f.ScanFolder(canceledCtx)
+
+	assert.False(t, f.IsScanned(), "folder must not be marked scanned when context is canceled")
+	assert.Equal(t, 0, sc.Calls(), "scanner must not be called when context is already canceled")
+	_, statErr := os.Stat(storageFile)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "storage must not be written when context is already canceled")
+
+	f.ScanFile(canceledCtx, types.FilePath(filepath.Join(repoDir, "file.go")))
+
+	assert.Equal(t, 0, sc.Calls(), "ScanFile must not call scanner when context is already canceled")
+	_, statErr = os.Stat(storageFile)
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "ScanFile must not write storage when context is already canceled")
+
+	f.ScanFolder(t.Context())
+
+	assert.Equal(t, 1, sc.Calls())
+	assert.True(t, f.IsScanned())
+	_, err = os.Stat(storageFile)
+	assert.NoError(t, err)
+}
+
+type midScanCancelScanner struct {
+	*scanner.TestScanner
+	cancel context.CancelFunc
+}
+
+func (s *midScanCancelScanner) Scan(ctx context.Context, path types.FilePath, processResults types.ScanResultProcessor, postAction types.PostAction) {
+	s.cancel()
+	s.TestScanner.Scan(ctx, path, processResults, postAction)
+}
+
+func Test_Folder_ScanFolder_MidScanCancellation_DoesNotMarkScanned(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	sc := &midScanCancelScanner{
+		TestScanner: scanner.NewTestScanner(),
+		cancel:      cancel,
+	}
+	f := NewFolder(
+		conf, engine.GetLogger(), types.FilePath(t.TempDir()), "test", sc,
+		hover.NewFakeHoverService(), scanner.NewMockScanNotifier(), notification.NewMockNotifier(),
+		persistence.NewNopScanPersister(), scanstates.NewNoopStateAggregator(),
+		featureflag.NewFakeService(), defaultResolver(engine), engine,
+	)
+
+	f.ScanFolder(ctx)
+
+	assert.Equal(t, 1, sc.Calls())
+	assert.False(t, f.IsScanned(), "folder must not be marked scanned when context is canceled mid-scan")
 }

@@ -76,12 +76,11 @@ import (
 // initializedHandler, which launches the heavy init in a goroutine, to
 // shutdownHandler, which must cancel and await it before disposing the notifier/
 // tree-emitter/timers it uses. It is per-server, so parallel servers in one process
-// cannot cancel each other's init or cache-check goroutine.
+// cannot cancel each other's init goroutine.
 type backgroundInit struct {
-	mu         sync.Mutex
-	cancel     context.CancelFunc
-	done       chan struct{}
-	cacheCheck context.CancelFunc
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 func (b *backgroundInit) setInit(cancel context.CancelFunc, done chan struct{}) {
@@ -90,16 +89,80 @@ func (b *backgroundInit) setInit(cancel context.CancelFunc, done chan struct{}) 
 	b.cancel, b.done = cancel, done
 }
 
-func (b *backgroundInit) setCacheCheck(cancel context.CancelFunc) {
+func (b *backgroundInit) get() (cancel context.CancelFunc, done chan struct{}) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.cacheCheck = cancel
+	return b.cancel, b.done
 }
 
-func (b *backgroundInit) get() (cancel context.CancelFunc, done chan struct{}, cacheCheck context.CancelFunc) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.cancel, b.done, b.cacheCheck
+type scanWaiter interface {
+	WaitForScans(timeout time.Duration) bool
+}
+
+type backgroundTasks struct {
+	mu      sync.Mutex
+	stopped bool
+	wg      sync.WaitGroup
+	dones   []<-chan struct{}
+}
+
+func (t *backgroundTasks) goTask(fn func()) {
+	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
+	t.wg.Add(1)
+	t.mu.Unlock()
+	go func() {
+		defer t.wg.Done()
+		fn()
+	}()
+}
+
+func (t *backgroundTasks) startWatched(start func() <-chan struct{}) {
+	t.mu.Lock()
+	if t.stopped {
+		t.mu.Unlock()
+		return
+	}
+	t.wg.Add(1)
+	t.mu.Unlock()
+	defer t.wg.Done()
+
+	done := start()
+	if done == nil {
+		return
+	}
+	t.mu.Lock()
+	t.dones = append(t.dones, done)
+	t.mu.Unlock()
+}
+
+func (t *backgroundTasks) wait(timeout time.Duration) bool {
+	t.mu.Lock()
+	t.stopped = true
+	t.mu.Unlock()
+
+	allDone := make(chan struct{})
+	go func() {
+		t.wg.Wait()
+		t.mu.Lock()
+		dones := t.dones
+		t.mu.Unlock()
+		for _, ch := range dones {
+			<-ch
+		}
+		close(allDone)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-allDone:
+		return true
+	case <-timer.C:
+		return false
+	}
 }
 
 // backgroundInitShutdownTimeout bounds how long shutdown waits for the background
@@ -319,8 +382,9 @@ func initHandlers(srv *jrpc2.Server, handlers handler.Map, conf configuration.Co
 	scanCtx := deps.ScanCtx
 	scanCancel := deps.ScanCancel
 	bgInit := &backgroundInit{}
-	handlers["initialize"] = enrich(initializeHandler(conf, engine, srv, progressStopChan, scanCtx))
-	handlers["initialized"] = enrich(initializedHandler(conf, engine, srv, bgInit))
+	bgTasks := &backgroundTasks{}
+	handlers["initialize"] = enrich(initializeHandler(conf, engine, srv, progressStopChan, scanCtx, bgTasks))
+	handlers["initialized"] = enrich(initializedHandler(conf, engine, srv, scanCtx, bgInit, bgTasks))
 	var onFileChange func(types.FilePath)
 	if deps.RemediationNotifier != nil {
 		onFileChange = deps.RemediationNotifier.InvalidateFile
@@ -328,7 +392,7 @@ func initHandlers(srv *jrpc2.Server, handlers handler.Map, conf configuration.Co
 	handlers["textDocument/didChange"] = enrich(textDocumentDidChangeHandler(conf, onFileChange))
 	handlers["textDocument/didClose"] = enrich(noOpHandler())
 	handlers[textDocumentDidOpenOperation] = enrich(textDocumentDidOpenHandler(conf))
-	handlers[textDocumentDidSaveOperation] = enrich(textDocumentDidSaveHandler(conf, onFileChange, scanCtx))
+	handlers[textDocumentDidSaveOperation] = enrich(textDocumentDidSaveHandler(conf, onFileChange, scanCtx, bgTasks))
 	handlers["textDocument/hover"] = enrich(textDocumentHover())
 	handlers["textDocument/codeAction"] = enrich(textDocumentCodeActionHandler(logger, deps.CodeActionService))
 	handlers["textDocument/codeLens"] = enrich(codeLensHandler())
@@ -336,9 +400,9 @@ func initHandlers(srv *jrpc2.Server, handlers handler.Map, conf configuration.Co
 	handlers["textDocument/willSave"] = enrich(noOpHandler())
 	handlers["textDocument/willSaveWaitUntil"] = enrich(noOpHandler())
 	handlers["codeAction/resolve"] = enrich(codeActionResolveHandler(logger, deps.CodeActionService, srv))
-	handlers["shutdown"] = enrich(shutdownHandler(progressStopChan, scanCancel, deps.TreeEmitter, bgInit))
+	handlers["shutdown"] = enrich(shutdownHandler(conf, progressStopChan, scanCancel, deps.TreeEmitter, bgInit, bgTasks))
 	handlers["exit"] = enrich(exitHandler(srv))
-	handlers["workspace/didChangeWorkspaceFolders"] = enrich(workspaceDidChangeWorkspaceFoldersHandler(conf, engine, srv, scanCtx))
+	handlers["workspace/didChangeWorkspaceFolders"] = enrich(workspaceDidChangeWorkspaceFoldersHandler(conf, engine, srv, scanCtx, bgTasks))
 	handlers["workspace/willDeleteFiles"] = enrich(workspaceWillDeleteFilesHandler(conf))
 	handlers["workspace/didChangeConfiguration"] = enrich(workspaceDidChangeConfiguration(conf, srv))
 	handlers["window/workDoneProgress/cancel"] = enrich(windowWorkDoneProgressCancelHandler(conf))
@@ -667,7 +731,7 @@ func codeLensHandler() jrpc2.Handler {
 	})
 }
 
-func workspaceDidChangeWorkspaceFoldersHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, scanCtx context.Context) jrpc2.Handler { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
+func workspaceDidChangeWorkspaceFoldersHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, scanCtx context.Context, bgTasks *backgroundTasks) jrpc2.Handler { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
 	return handler.New(func(ctx context.Context, params types.DidChangeWorkspaceFoldersParams) (any, error) {
 		// The context provided by the JSON-RPC server is canceled once a new message is being processed,
 		// so we don't want to propagate it to functions that start background operations.
@@ -695,7 +759,7 @@ func workspaceDidChangeWorkspaceFoldersHandler(conf configuration.Configuration,
 		command.HandleFolders(conf, engine, &logger, notifier, scanPersister, scanStateAgg, featureFlags, configResolver)
 		for _, f := range changedFolders {
 			if f.IsAutoScanEnabled() {
-				go f.ScanFolder(scanCtx)
+				bgTasks.goTask(func() { f.ScanFolder(scanCtx) })
 			}
 		}
 		return nil, nil
@@ -711,7 +775,7 @@ func initNetworkAccessHeaders(engine workflow.Engine) {
 
 const storageWatchInterval = 2 * time.Second
 
-func initializeHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, progressStopChan <-chan bool, scanCtx context.Context) handler.Func {
+func initializeHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, progressStopChan <-chan bool, scanCtx context.Context, bgTasks *backgroundTasks) handler.Func { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
 	return handler.New(func(ctx context.Context, params types.InitializeParams) (any, error) {
 		method := "initializeHandler"
 		logger := ctx2.LoggerFromContext(ctx).With().Str("method", method).Logger()
@@ -739,7 +803,9 @@ func initializeHandler(conf configuration.Configuration, engine workflow.Engine,
 		// (queued until SettingIsLspInitialized turns true).
 		// withContext guarantees AuthenticationService is non-nil before any handler runs.
 		authentication.RegisterOAuthStorageBridge(storage, mustAuthenticationServiceFromContext(ctx))
-		storage.WatchFileForWritesByOtherProcesses(scanCtx, storageWatchInterval)
+		bgTasks.startWatched(func() <-chan struct{} {
+			return storage.WatchFileForWritesByOtherProcesses(scanCtx, storageWatchInterval)
+		})
 
 		if err := addWorkspaceFolders(ctx, conf, &logger, engine, params); err != nil {
 			return nil, err
@@ -945,7 +1011,7 @@ func getDownloadURL(conf configuration.Configuration, engine workflow.Engine, pr
 	}
 }
 
-func initializedHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, bgInit *backgroundInit) handler.Func {
+func initializedHandler(conf configuration.Configuration, engine workflow.Engine, srv *jrpc2.Server, scanCtx context.Context, bgInit *backgroundInit, bgTasks *backgroundTasks) handler.Func { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
 	return handler.New(func(ctx context.Context, params types.InitializedParams) (any, error) {
 		// Readiness-signal safety net. The normal signal fires at the END of the
 		// background scanner-init goroutine launched below (scanner-readiness waiters
@@ -1014,14 +1080,8 @@ func initializedHandler(conf configuration.Configuration, engine workflow.Engine
 			go learnService.MaintainCacheFunc()
 		}()
 
-		// The cache janitor is auth-independent and cheap; keep it on the handler
-		// goroutine so the cancel func is recorded before shutdown can read it (avoids a
-		// data race with shutdownHandler that moving it into the background goroutine
-		// would introduce).
 		deleteExpiredCache(conf)
-		cacheCtx, cancel := context.WithCancel(context.Background())
-		bgInit.setCacheCheck(cancel)
-		go periodicallyCheckForExpiredCache(cacheCtx, conf)
+		bgTasks.goTask(func() { periodicallyCheckForExpiredCache(scanCtx, conf) })
 
 		// Run scanner init, folder handling and the first workspace scan in the
 		// background. A failing/slow startup token refresh runs inside scanner Init;
@@ -1259,13 +1319,13 @@ func monitorClientProcess(pid int) time.Duration {
 	return time.Since(start)
 }
 
-func shutdownHandler(progressStopChan chan<- bool, scanCancel context.CancelFunc, treeEmitter *treeview.TreeScanStateEmitter, bgInit *backgroundInit) jrpc2.Handler {
+func shutdownHandler(conf configuration.Configuration, progressStopChan chan<- bool, scanCancel context.CancelFunc, treeEmitter *treeview.TreeScanStateEmitter, bgInit *backgroundInit, bgTasks *backgroundTasks) jrpc2.Handler {
 	return handler.New(func(ctx context.Context) (any, error) {
-		return nil, shutdown(ctx, progressStopChan, scanCancel, treeEmitter, bgInit)
+		return nil, shutdown(ctx, conf, progressStopChan, scanCancel, treeEmitter, bgInit, bgTasks)
 	})
 }
 
-func shutdown(ctx context.Context, progressStopChan chan<- bool, scanCancel context.CancelFunc, treeEmitter *treeview.TreeScanStateEmitter, bgInit *backgroundInit) error {
+func shutdown(ctx context.Context, conf configuration.Configuration, progressStopChan chan<- bool, scanCancel context.CancelFunc, treeEmitter *treeview.TreeScanStateEmitter, bgInit *backgroundInit, bgTasks *backgroundTasks) error {
 	logger := ctx2.LoggerFromContext(ctx).With().Str("method", "Shutdown").Logger()
 	logger.Info().Msg("ENTERING")
 	defer logger.Info().Msg("RETURNING")
@@ -1277,7 +1337,7 @@ func shutdown(ctx context.Context, progressStopChan chan<- bool, scanCancel cont
 	// awaiting guarantees the goroutine cannot run HandleFolders/ScanWorkspace against
 	// disposed state (IDE-2181). The wait is bounded so a non-cooperative init path
 	// cannot hang shutdown.
-	initCancel, initDone, cacheCheckCancel := bgInit.get()
+	initCancel, initDone := bgInit.get()
 	if initCancel != nil {
 		initCancel()
 	}
@@ -1289,9 +1349,6 @@ func shutdown(ctx context.Context, progressStopChan chan<- bool, scanCancel cont
 		}
 	}
 
-	if cacheCheckCancel != nil {
-		cacheCheckCancel()
-	}
 	treeEmitter.Dispose()
 	// Cancel the server-lifetime scan context so that any in-flight workspace scan
 	// goroutines exit cleanly. This happens BEFORE the progress listener is stopped:
@@ -1299,6 +1356,16 @@ func shutdown(ctx context.Context, progressStopChan chan<- bool, scanCancel cont
 	// has already gone away blocks as soon as the channel buffer fills. Cancel funcs
 	// are idempotent, so a second shutdown call is safe.
 	scanCancel()
+	if !bgTasks.wait(backgroundInitShutdownTimeout) {
+		logger.Warn().Msg("timed out waiting for background tasks to finish during shutdown; disposing anyway")
+	}
+	if conf != nil {
+		if ws, ok := config.GetWorkspace(conf).(scanWaiter); ok {
+			if !ws.WaitForScans(backgroundInitShutdownTimeout) {
+				logger.Warn().Msg("timed out waiting for workspace scans to finish during shutdown; disposing anyway")
+			}
+		}
+	}
 	// Non-blocking: if initialize was never called the listener goroutine was
 	// never started, so no one reads the channel. A second shutdown call (e.g.
 	// from t.Cleanup after an explicit shutdown in the test body) must not block.
@@ -1371,7 +1438,7 @@ func textDocumentDidOpenHandler(conf configuration.Configuration) jrpc2.Handler 
 	})
 }
 
-func textDocumentDidSaveHandler(conf configuration.Configuration, onFileChange func(types.FilePath), scanCtx context.Context) jrpc2.Handler { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
+func textDocumentDidSaveHandler(conf configuration.Configuration, onFileChange func(types.FilePath), scanCtx context.Context, bgTasks *backgroundTasks) jrpc2.Handler { //nolint:revive // scanCtx follows stdlib convention for context parameters passed by value
 	return handler.New(func(ctx context.Context, params sglsp.DidSaveTextDocumentParams) (any, error) {
 		logger := ctx2.LoggerFromContext(ctx).With().Str("method", "TextDocumentDidSaveHandler").Logger()
 		logger.Debug().Interface("params", params).Msg("Receiving")
@@ -1395,12 +1462,12 @@ func textDocumentDidSaveHandler(conf configuration.Configuration, onFileChange f
 		}
 
 		if folder.IsAutoScanEnabled() && uri.IsDotSnykFile(params.TextDocument.URI) {
-			go folder.ScanFolder(scanCtx)
+			bgTasks.goTask(func() { folder.ScanFolder(scanCtx) })
 			return nil, nil
 		}
 
 		if folder.IsAutoScanEnabled() {
-			go folder.ScanFile(scanCtx, filePath)
+			bgTasks.goTask(func() { folder.ScanFile(scanCtx, filePath) })
 		} else {
 			logger.Warn().Msg("Not scanning, auto-scan is disabled")
 		}
