@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,12 +30,19 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/domain/ide/treeview"
+	"github.com/snyk/snyk-ls/domain/ide/workspace"
 	"github.com/snyk/snyk-ls/domain/scanstates"
+	"github.com/snyk/snyk-ls/domain/snyk/persistence"
+	"github.com/snyk/snyk-ls/domain/snyk/scanner"
+	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/internal/concurrency"
 	ctx2 "github.com/snyk/snyk-ls/internal/context"
 	"github.com/snyk/snyk-ls/internal/notification"
 	er "github.com/snyk/snyk-ls/internal/observability/error_reporting"
+	"github.com/snyk/snyk-ls/internal/observability/performance"
+	"github.com/snyk/snyk-ls/internal/product"
 	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
@@ -359,4 +367,251 @@ func Test_LaunchFolderAndFileScan_SkipWhenContextCanceled(t *testing.T) {
 			require.True(t, folder.finished.Load())
 		})
 	}
+}
+
+type gatingTreeNotifier struct {
+	notification.Notifier
+	mu                  sync.Mutex
+	disposed            bool
+	sentBeforeDispose   []types.TreeView
+	sentAfterDispose    []types.TreeView
+	treeSent            chan struct{}
+	scanningSendStarted chan struct{}
+	releaseScanningSend chan struct{}
+	startOnce           sync.Once
+	releaseOnce         sync.Once
+}
+
+func newGatingTreeNotifier() *gatingTreeNotifier {
+	return &gatingTreeNotifier{
+		// Use NewNotifier rather than NewMockNotifier because MockNotifier.DisposeListener panics.
+		Notifier:            notification.NewNotifier(),
+		treeSent:            make(chan struct{}, 16),
+		scanningSendStarted: make(chan struct{}),
+		releaseScanningSend: make(chan struct{}),
+	}
+}
+
+func (n *gatingTreeNotifier) release() {
+	n.releaseOnce.Do(func() { close(n.releaseScanningSend) })
+}
+
+func (n *gatingTreeNotifier) resetRecorded() {
+	n.mu.Lock()
+	n.sentBeforeDispose = nil
+	n.sentAfterDispose = nil
+	n.mu.Unlock()
+}
+
+func (n *gatingTreeNotifier) DisposeListener() {
+	n.mu.Lock()
+	n.disposed = true
+	n.mu.Unlock()
+	n.Notifier.DisposeListener()
+}
+
+func (n *gatingTreeNotifier) isDisposed() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.disposed
+}
+
+func (n *gatingTreeNotifier) Send(msg any) {
+	if tv, ok := msg.(types.TreeView); ok {
+		if strings.Contains(tv.TreeViewHtml, "Scanning...") {
+			n.startOnce.Do(func() { close(n.scanningSendStarted) })
+			<-n.releaseScanningSend
+		}
+		n.mu.Lock()
+		if n.disposed {
+			n.sentAfterDispose = append(n.sentAfterDispose, tv)
+		} else {
+			n.sentBeforeDispose = append(n.sentBeforeDispose, tv)
+		}
+		n.mu.Unlock()
+		select {
+		case n.treeSent <- struct{}{}:
+		default:
+		}
+	}
+	n.Notifier.Send(msg)
+}
+
+func (n *gatingTreeNotifier) getSentBeforeDispose() []types.TreeView {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]types.TreeView, len(n.sentBeforeDispose))
+	copy(out, n.sentBeforeDispose)
+	return out
+}
+
+func (n *gatingTreeNotifier) getSentAfterDispose() []types.TreeView {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]types.TreeView, len(n.sentAfterDispose))
+	copy(out, n.sentAfterDispose)
+	return out
+}
+
+type blockingScanStateEmitter struct {
+	mu        sync.Mutex
+	closed    bool
+	wg        sync.WaitGroup
+	started   chan struct{}
+	release   chan struct{}
+	startOnce sync.Once
+}
+
+func newBlockingScanStateEmitter() *blockingScanStateEmitter {
+	return &blockingScanStateEmitter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (e *blockingScanStateEmitter) Emit(_ scanstates.StateSnapshot) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.wg.Add(1)
+	e.mu.Unlock()
+	defer e.wg.Done()
+
+	e.startOnce.Do(func() { close(e.started) })
+	<-e.release
+}
+
+func (e *blockingScanStateEmitter) releaseAndWait() {
+	e.mu.Lock()
+	if !e.closed {
+		e.closed = true
+		close(e.release)
+	}
+	e.mu.Unlock()
+	e.wg.Wait()
+}
+
+type immediateExitScanScanner struct {
+	*scanner.TestScanner
+	agg         scanstates.Aggregator
+	scanStarted chan struct{}
+	scanExited  chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
+	exitOnce    sync.Once
+	releaseOnce sync.Once
+}
+
+func newImmediateExitScanScanner(agg scanstates.Aggregator) *immediateExitScanScanner {
+	return &immediateExitScanScanner{
+		TestScanner: scanner.NewTestScanner(),
+		agg:         agg,
+		scanStarted: make(chan struct{}),
+		scanExited:  make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+}
+
+func (s *immediateExitScanScanner) closeRelease() {
+	s.releaseOnce.Do(func() { close(s.release) })
+}
+
+func (s *immediateExitScanScanner) Scan(ctx context.Context, path types.FilePath, _ types.ScanResultProcessor, postAction types.PostAction) {
+	defer s.exitOnce.Do(func() { close(s.scanExited) })
+	defer func() {
+		if postAction != nil {
+			postAction()
+		}
+	}()
+
+	s.agg.SetScanInProgress(path, product.ProductCode, false)
+	s.startOnce.Do(func() { close(s.scanStarted) })
+
+	select {
+	case <-ctx.Done():
+		s.agg.SetScanDone(path, product.ProductCode, false, nil)
+	case <-s.release:
+	}
+}
+
+func Test_Shutdown_FlushesFinalPostScanTreeViewBeforeNotifierDispose(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+	types.SetGlobalUser(conf, types.SettingSnykCodeEnabled, true)
+	resolver := testutil.DefaultConfigResolver(engine)
+
+	gatingNotif := newGatingTreeNotifier()
+
+	treeEmitter, err := treeview.NewTreeScanStateEmitter(conf, engine.GetLogger(), gatingNotif)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		gatingNotif.release()
+		treeEmitter.Dispose()
+	})
+
+	blockingSibling := newBlockingScanStateEmitter()
+	t.Cleanup(blockingSibling.releaseAndWait)
+
+	compositeEmitter := scanstates.NewCompositeEmitter(treeEmitter, scanstates.NewAsyncEmitter(blockingSibling))
+	agg := scanstates.NewScanStateAggregator(conf, engine.GetLogger(), compositeEmitter, resolver, engine)
+
+	sc := newImmediateExitScanScanner(agg)
+
+	ffSvc := featureflag.NewFakeService()
+	ws := workspace.New(
+		conf, engine.GetLogger(), performance.NewInstrumentor(), sc,
+		nil, scanner.NewMockScanNotifier(), gatingNotif, persistence.NewNopScanPersister(),
+		agg, ffSvc, resolver, engine,
+	)
+	config.SetWorkspace(conf, ws)
+	t.Cleanup(func() {
+		sc.closeRelease()
+		ws.StopAndWaitForScans(2 * time.Second)
+	})
+
+	folderPath := types.PathKey(types.FilePath(t.TempDir()))
+	folder := workspace.NewFolder(
+		conf, engine.GetLogger(), folderPath, "flush-folder", sc,
+		nil, scanner.NewMockScanNotifier(), gatingNotif, persistence.NewNopScanPersister(),
+		agg, ffSvc, resolver, engine,
+	)
+	ws.AddFolder(folder)
+
+	// Drain the initial folder-registration TreeView before starting the scan so sent[0] is the scan's Scanning... render.
+	agg.AddNewFolder(folderPath)
+	testsupport.RequireEventuallyClosed(t, blockingSibling.started, 5*time.Second, time.Millisecond, "async sibling did not start")
+	testsupport.RequireEventuallyReceive(t, gatingNotif.treeSent, 5*time.Second, time.Millisecond, "initial folder TreeView was not emitted")
+	gatingNotif.resetRecorded()
+
+	scanCtx, scanCancel := context.WithCancel(t.Context())
+	t.Cleanup(scanCancel)
+	ws.ScanFolder(scanCtx, folder)
+
+	testsupport.RequireEventuallyClosed(t, sc.scanStarted, 5*time.Second, time.Millisecond, "scan never started")
+	testsupport.RequireEventuallyClosed(t, gatingNotif.scanningSendStarted, 5*time.Second, time.Millisecond, "in-flight Scanning... render never reached notifier.Send")
+
+	ctx := newShutdownTestContext(t, engine, gatingNotif)
+	shutdownDone := make(chan error, 1)
+	go func() {
+		shutdownDone <- shutdown(ctx, conf, make(chan bool, 1), scanCancel, treeEmitter, &concurrency.TaskGroup{})
+	}()
+
+	testsupport.RequireEventuallyClosed(t, sc.scanExited, 5*time.Second, time.Millisecond, "scan did not exit on shutdown cancellation")
+	testsupport.RequireNeverReceive(t, shutdownDone, 20*time.Millisecond, time.Millisecond, "shutdown returned while tree view render was still in flight")
+
+	gatingNotif.release()
+
+	shutdownErr := testsupport.RequireEventuallyReceive(t, shutdownDone, 5*time.Second, time.Millisecond, "shutdown did not return after tree view render unblocked")
+	require.NoError(t, shutdownErr)
+
+	require.True(t, gatingNotif.isDisposed(), "notifier.DisposeListener() must be called during shutdown")
+	require.Empty(t, gatingNotif.getSentAfterDispose(), "no TreeView notifications may be sent after notifier.DisposeListener()")
+	sent := gatingNotif.getSentBeforeDispose()
+	require.Len(t, sent, 2, "expected both in-flight Scanning... and flushed post-scan TreeView notifications before notifier disposal")
+	assert.Contains(t, sent[0].TreeViewHtml, "Scanning...")
+	assert.Contains(t, sent[1].TreeViewHtml, `<span class="tree-label">No issues found</span>`)
+	assert.NotContains(t, sent[1].TreeViewHtml, "Scanning...")
+	assert.Equal(t, 0, sent[1].TotalIssues)
 }
