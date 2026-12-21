@@ -64,6 +64,9 @@ js-tests/fixtures/
 
 .qodo
 
+# Compatibility matrix cache
+.cache/compatibility-matrix/
+
 # Snyk Security Extension - AI Rules (auto-generated)
 .cursor/rules/snyk_rules.mdc
 
