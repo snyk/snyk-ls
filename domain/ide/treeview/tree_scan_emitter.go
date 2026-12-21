@@ -19,6 +19,7 @@ package treeview
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/snyk/go-application-framework/pkg/configuration"
@@ -26,6 +27,7 @@ import (
 	"github.com/snyk/snyk-ls/application/config"
 	"github.com/snyk/snyk-ls/domain/scanstates"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
+	"github.com/snyk/snyk-ls/internal/concurrency"
 	"github.com/snyk/snyk-ls/internal/notification"
 	"github.com/snyk/snyk-ls/internal/types"
 )
@@ -46,8 +48,10 @@ type TreeScanStateEmitter struct {
 	renderer *TreeHtmlRenderer
 
 	pendingState *scanstates.StateSnapshot
+	disposed     bool
 	renderSignal chan struct{}
 	done         chan struct{}
+	loop         concurrency.TaskGroup
 	disposeOnce  sync.Once
 }
 
@@ -67,7 +71,7 @@ func NewTreeScanStateEmitter(conf configuration.Configuration, logger *zerolog.L
 		renderSignal: make(chan struct{}, 1),
 		done:         make(chan struct{}),
 	}
-	go e.renderLoop()
+	e.loop.Go(e.renderLoop)
 	return e, nil
 }
 
@@ -75,6 +79,10 @@ func NewTreeScanStateEmitter(conf configuration.Configuration, logger *zerolog.L
 // It returns immediately so the ScanStateAggregator pipeline is not blocked.
 func (e *TreeScanStateEmitter) Emit(state scanstates.StateSnapshot) {
 	e.mu.Lock()
+	if e.disposed {
+		e.mu.Unlock()
+		return
+	}
 	e.pendingState = &state
 	e.mu.Unlock()
 
@@ -85,14 +93,31 @@ func (e *TreeScanStateEmitter) Emit(state scanstates.StateSnapshot) {
 	}
 }
 
-// Dispose stops the background render goroutine. Safe to call multiple times,
-// and on a nil receiver: emitter construction is allowed to fail, so owners
-// hold an optional emitter and can dispose it unconditionally.
+const defaultDisposeTimeout = 5 * time.Second
+
+// Dispose stops the background render goroutine and waits up to defaultDisposeTimeout
+// for it to exit so no render or notifier send runs after Dispose returns. Safe to
+// call multiple times, and on a nil receiver: emitter construction is allowed to fail,
+// so owners hold an optional emitter and can dispose it unconditionally.
 func (e *TreeScanStateEmitter) Dispose() {
+	e.DisposeWithTimeout(defaultDisposeTimeout)
+}
+
+// DisposeWithTimeout stops the background render goroutine and waits up to timeout
+// for it to exit, returning true if the render loop exited before the timeout.
+// Safe to call multiple times, and on a nil receiver.
+func (e *TreeScanStateEmitter) DisposeWithTimeout(timeout time.Duration) bool {
 	if e == nil {
-		return
+		return true
 	}
-	e.disposeOnce.Do(func() { close(e.done) })
+	e.disposeOnce.Do(func() {
+		e.mu.Lock()
+		e.disposed = true
+		e.pendingState = nil
+		e.mu.Unlock()
+		close(e.done)
+	})
+	return e.loop.StopAndWait(timeout)
 }
 
 func (e *TreeScanStateEmitter) renderLoop() {
@@ -101,6 +126,11 @@ func (e *TreeScanStateEmitter) renderLoop() {
 		case <-e.done:
 			return
 		case <-e.renderSignal:
+			select {
+			case <-e.done:
+				return
+			default:
+			}
 			e.renderPending()
 		}
 	}
@@ -108,6 +138,10 @@ func (e *TreeScanStateEmitter) renderLoop() {
 
 func (e *TreeScanStateEmitter) renderPending() {
 	e.mu.Lock()
+	if e.disposed {
+		e.mu.Unlock()
+		return
+	}
 	state := e.pendingState
 	e.pendingState = nil
 	e.mu.Unlock()

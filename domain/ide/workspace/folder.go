@@ -336,7 +336,7 @@ func (f *Folder) SetStatus(status types.FolderStatus) {
 
 func (f *Folder) ScanFolder(ctx context.Context) {
 	f.scan(ctx, f.path)
-	if ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil {
 		return
 	}
 	f.mutex.Lock()
@@ -354,7 +354,7 @@ func (f *Folder) Contains(path types.FilePath) bool {
 
 func (f *Folder) scan(ctx context.Context, path types.FilePath) {
 	const method = "domain.ide.workspace.folder.scan"
-	if ctx.Err() != nil {
+	if ctx == nil || ctx.Err() != nil {
 		return
 	}
 	if !f.IsTrusted() {

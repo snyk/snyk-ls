@@ -198,7 +198,7 @@ func TestTrustWorkspaceFolders_UsesInjectedScanCtx(t *testing.T) {
 	f1 := types.PathKey(types.FilePath(t.TempDir()))
 	w.AddFolder(workspace.NewFolder(conf, engine.GetLogger(), f1, "folder-one", sc, nil, scanNotifier, notification.NewMockNotifier(), scanPersister, scanStateAggregator, featureflag.NewFakeService(), resolver, engine))
 	config.SetWorkspace(conf, w)
-	t.Cleanup(func() { require.True(t, w.WaitForScans(5*time.Second)) })
+	t.Cleanup(func() { require.True(t, w.StopAndWaitForScans(5*time.Second)) })
 
 	scanCtx, scanCancel := context.WithCancel(t.Context())
 	defer scanCancel()

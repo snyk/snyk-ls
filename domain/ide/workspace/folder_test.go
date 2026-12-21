@@ -2088,3 +2088,24 @@ func Test_Folder_ScanFolder_MidScanCancellation_DoesNotMarkScanned(t *testing.T)
 	assert.Equal(t, 1, sc.Calls())
 	assert.False(t, f.IsScanned(), "folder must not be marked scanned when context is canceled mid-scan")
 }
+
+func Test_Folder_ScanFolderAndScanFile_NilContextDoesNotPanicOrScan(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+
+	sc := scanner.NewTestScanner()
+	f := NewFolder(
+		conf, engine.GetLogger(), types.FilePath(t.TempDir()), "test", sc,
+		hover.NewFakeHoverService(), scanner.NewMockScanNotifier(), notification.NewMockNotifier(),
+		persistence.NewNopScanPersister(), scanstates.NewNoopStateAggregator(),
+		featureflag.NewFakeService(), defaultResolver(engine), engine,
+	)
+
+	require.NotPanics(t, func() {
+		f.ScanFolder(nil)                                                           //nolint:staticcheck // testing nil context guard
+		f.ScanFile(nil, types.FilePath(filepath.Join(string(f.Path()), "file.go"))) //nolint:staticcheck // testing nil context guard
+	})
+
+	assert.Equal(t, 0, sc.Calls())
+	assert.False(t, f.IsScanned())
+}

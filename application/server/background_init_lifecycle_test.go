@@ -37,19 +37,24 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/creachadair/jrpc2"
 	"github.com/creachadair/jrpc2/server"
+	"github.com/snyk/go-application-framework/pkg/configuration"
+	"github.com/snyk/go-application-framework/pkg/workflow"
 	sglsp "github.com/sourcegraph/go-lsp"
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/snyk-ls/application/config"
+	"github.com/snyk/snyk-ls/application/di"
 	"github.com/snyk/snyk-ls/domain/ide/workspace"
 	"github.com/snyk/snyk-ls/domain/snyk/scanner"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
+	storage2 "github.com/snyk/snyk-ls/internal/storage"
 	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
@@ -328,15 +333,27 @@ func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, recorder
 	require.ErrorIs(t, scanCtx.Err(), context.Canceled)
 }
 
-func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
+type lifecycleScanServer struct {
+	engine   workflow.Engine
+	conf     configuration.Configuration
+	sc       *lifecycleScanner
+	loc      server.Local
+	recorder *testsupport.JsonRPCRecorder
+	deps     di.Dependencies
+	ws       *workspace.Workspace
+}
+
+func setupLifecycleScanServer(t *testing.T, initialFolderCount int) lifecycleScanServer {
+	t.Helper()
 	engine, tokenService := testutil.UnitTestWithEngine(t)
 	conf := engine.GetConfiguration()
 
 	sc := newLifecycleScanner()
 	sc.blockInit = false
-	defer close(sc.release)
 
 	loc, recorder, deps := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
+	t.Cleanup(func() { close(sc.release) })
+
 	ws := workspace.New(
 		conf, engine.GetLogger(), performance.NewInstrumentor(), sc,
 		deps.HoverService, deps.ScanNotifier, deps.Notifier, deps.ScanPersister,
@@ -344,7 +361,7 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 	)
 	config.SetWorkspace(conf, ws)
 
-	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 0))
+	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, initialFolderCount))
 	require.NoError(t, err)
 	_, err = loc.Client.Call(t.Context(), "initialized", types.InitializedParams{})
 	require.NoError(t, err)
@@ -353,13 +370,27 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 		return conf.GetBool(types.SettingIsLspInitialized)
 	}, 5*time.Second, 10*time.Millisecond)
 
+	return lifecycleScanServer{
+		engine:   engine,
+		conf:     conf,
+		sc:       sc,
+		loc:      loc,
+		recorder: recorder,
+		deps:     deps,
+		ws:       ws,
+	}
+}
+
+func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
+	env := setupLifecycleScanServer(t, 0)
+
 	require.Eventually(t, func() bool {
-		return len(recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
+		return len(env.recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
 	}, 5*time.Second, 10*time.Millisecond)
-	recorder.ClearNotificationsByMethod("$/snyk.treeView")
+	env.recorder.ClearNotificationsByMethod("$/snyk.treeView")
 
 	folderDir := t.TempDir()
-	_, err = loc.Client.Call(t.Context(), "workspace/didChangeWorkspaceFolders", types.DidChangeWorkspaceFoldersParams{
+	_, err := env.loc.Client.Call(t.Context(), "workspace/didChangeWorkspaceFolders", types.DidChangeWorkspaceFoldersParams{
 		Event: types.WorkspaceFoldersChangeEvent{
 			Added: []types.WorkspaceFolder{
 				{Name: "added-folder", Uri: uri.PathToUri(types.FilePath(folderDir))},
@@ -368,81 +399,89 @@ func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "workspace folder scan")
+	assertShutdownCancelsAndAwaitsScan(t, env.loc, env.recorder, env.sc, "workspace folder scan")
 }
 
 func Test_Shutdown_CancelsAndAwaitsInitialWorkspaceScan(t *testing.T) {
+	env := setupLifecycleScanServer(t, 1)
+
+	assertShutdownCancelsAndAwaitsScan(t, env.loc, env.recorder, env.sc, "initial workspace scan")
+}
+
+func Test_Shutdown_CancelsAndAwaitsTextDocumentDidSaveScan(t *testing.T) {
+	env := setupLifecycleScanServer(t, 0)
+
+	folderPath := types.PathKey(types.FilePath(t.TempDir()))
+	folder := workspace.NewFolder(
+		env.conf, env.engine.GetLogger(), folderPath, "saved-folder", env.sc,
+		env.deps.HoverService, env.deps.ScanNotifier, env.deps.Notifier, env.deps.ScanPersister,
+		env.deps.ScanStateAggregator, env.deps.FeatureFlagService, env.deps.ConfigResolver, env.engine,
+	)
+	env.ws.AddFolder(folder)
+
+	filePath := types.FilePath(filepath.Join(string(folderPath), "main.go"))
+	_, err := env.loc.Client.Call(t.Context(), textDocumentDidSaveOperation, sglsp.DidSaveTextDocumentParams{
+		TextDocument: sglsp.TextDocumentIdentifier{URI: uri.PathToUri(filePath)},
+	})
+	require.NoError(t, err)
+
+	assertShutdownCancelsAndAwaitsScan(t, env.loc, env.recorder, env.sc, "textDocument/didSave file scan")
+}
+
+func Test_InitializedAfterShutdown_DoesNotStartBackgroundInit(t *testing.T) {
 	engine, tokenService := testutil.UnitTestWithEngine(t)
 	conf := engine.GetConfiguration()
 
 	sc := newLifecycleScanner()
-	sc.blockInit = false
 	defer close(sc.release)
 
-	loc, recorder, _ := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
+	loc, _, _ := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
+	disableAutoScan(t, conf)
 
 	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 1))
 	require.NoError(t, err)
+	_, err = loc.Client.Call(t.Context(), "shutdown", nil)
+	require.NoError(t, err)
+
 	_, err = loc.Client.Call(t.Context(), "initialized", types.InitializedParams{})
 	require.NoError(t, err)
 
-	require.Eventually(t, func() bool {
-		return conf.GetBool(types.SettingIsLspInitialized)
-	}, 5*time.Second, 10*time.Millisecond)
-
-	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "initial workspace scan")
+	require.True(t, conf.GetBool(types.SettingIsLspInitialized), "readiness signal must still flip to true when initialized arrives after shutdown")
+	require.Never(t, func() bool {
+		select {
+		case <-sc.initStarted:
+			return true
+		default:
+			return false
+		}
+	}, 50*time.Millisecond, time.Millisecond, "scanner Init must not start after shutdown")
+	require.Nil(t, sc.getInitCtx(), "scanner Init must never be invoked after shutdown")
 }
 
-func Test_BackgroundTasks_AfterWait_DoesNotRunOrPanic(t *testing.T) {
-	tasks := &backgroundTasks{}
-	require.True(t, tasks.wait(time.Second))
+func Test_Shutdown_DrainsStorageWatcher(t *testing.T) {
+	engine, tokenService := testutil.UnitTestWithEngine(t)
+	conf := engine.GetConfiguration()
 
-	taskRan := make(chan struct{}, 1)
-	watchedRan := false
-	require.NotPanics(t, func() {
-		tasks.goTask(func() { taskRan <- struct{}{} })
-		tasks.startWatched(func() <-chan struct{} {
-			watchedRan = true
-			ch := make(chan struct{})
-			close(ch)
-			return ch
-		})
-	})
+	loc, _, _ := setupServer(t, engine, tokenService, WithRealDI())
+	disableAutoScan(t, conf)
 
-	require.False(t, watchedRan)
-	require.True(t, tasks.wait(time.Second))
-	testsupport.RequireNeverReceive(t, taskRan, 50*time.Millisecond, time.Millisecond, "goTask must not run fn after wait")
-}
+	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 0))
+	require.NoError(t, err)
 
-func Test_BackgroundTasks_WaitReturnsFalseOnTimeout(t *testing.T) {
-	t.Run("blocked goTask", func(t *testing.T) {
-		tasks := &backgroundTasks{}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		defer func() {
-			close(release)
-			require.True(t, tasks.wait(time.Second))
-		}()
+	waiter, ok := conf.GetStorage().(watcherWaiter)
+	require.True(t, ok, "initialized server storage must implement watcherWaiter")
+	swc, ok := conf.GetStorage().(storage2.StorageWithCallbacks)
+	require.True(t, ok, "initialized server storage must implement StorageWithCallbacks")
 
-		tasks.goTask(func() {
-			close(started)
-			<-release
-		})
-		testsupport.RequireEventuallyClosed(t, started, 5*time.Second, time.Millisecond, "blocked task did not start")
+	_, err = loc.Client.Call(t.Context(), "shutdown", nil)
+	require.NoError(t, err)
 
-		require.False(t, tasks.wait(20*time.Millisecond))
-	})
-
-	t.Run("blocked startWatched", func(t *testing.T) {
-		tasks := &backgroundTasks{}
-		watchedDone := make(chan struct{})
-		defer func() {
-			close(watchedDone)
-			require.True(t, tasks.wait(time.Second))
-		}()
-
-		tasks.startWatched(func() <-chan struct{} { return watchedDone })
-
-		require.False(t, tasks.wait(20*time.Millisecond))
-	})
+	// Calling WatchFileForWritesByOtherProcesses with an active context after shutdown
+	// must be a no-op because shutdown already called StopAndWaitForWatchers (stopping the
+	// TaskGroup). If shutdown had skipped StopAndWaitForWatchers, this would launch a live
+	// watcher and the timeout check below would fail.
+	postCtx, postCancel := context.WithCancel(t.Context())
+	defer postCancel()
+	swc.WatchFileForWritesByOtherProcesses(postCtx, 10*time.Millisecond)
+	require.True(t, waiter.StopAndWaitForWatchers(20*time.Millisecond), "storage watcher TaskGroup must already be stopped and drained when shutdown returns")
 }

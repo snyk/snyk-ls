@@ -31,6 +31,8 @@ import (
 	"github.com/adrg/xdg"
 	"github.com/rs/zerolog"
 	"github.com/snyk/go-application-framework/pkg/configuration"
+
+	"github.com/snyk/snyk-ls/internal/concurrency"
 )
 
 type StorageCallbackFunc func(string, any)
@@ -40,7 +42,7 @@ type StorageWithCallbacks interface {
 	RegisterCallback(key string, callback StorageCallbackFunc)
 	UnRegisterCallback(key string)
 	KeysByPrefix(prefix string) ([]string, error)
-	WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) <-chan struct{}
+	WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration)
 }
 
 type storage struct {
@@ -50,6 +52,7 @@ type storage struct {
 	mutex                    sync.RWMutex
 	logger                   *zerolog.Logger
 	valuesKnownToThisProcess map[string]any
+	watchers                 concurrency.TaskGroup
 }
 
 func (s *storage) Refresh(config configuration.Configuration, key string) error {
@@ -72,15 +75,11 @@ func (s *storage) Refresh(config configuration.Configuration, key string) error 
 	return nil
 }
 
-func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) <-chan struct{} {
-	done := make(chan struct{})
-	if ctx.Err() != nil {
-		close(done)
-		return done
+func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) {
+	if ctx == nil || ctx.Err() != nil {
+		return
 	}
-	s.rememberCurrentValues()
-	go func() {
-		defer close(done)
+	s.watchers.Start(s.rememberCurrentValues, func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -94,8 +93,13 @@ func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interv
 				s.runCallbacksForWritesByOtherProcesses()
 			}
 		}
-	}()
-	return done
+	})
+}
+
+// StopAndWaitForWatchers prevents future watcher launches and waits up to timeout
+// for running watcher goroutines to exit.
+func (s *storage) StopAndWaitForWatchers(timeout time.Duration) bool {
+	return s.watchers.StopAndWait(timeout)
 }
 
 func (s *storage) rememberCurrentValues() {

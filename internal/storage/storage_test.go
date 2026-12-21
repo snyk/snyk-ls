@@ -125,10 +125,11 @@ func Test_WatchFileForWritesByOtherProcesses_FiresCallbackForValuesWrittenByAnot
 	require.NoError(t, err)
 
 	ctx, cancel := context.WithCancel(t.Context())
-	done := watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	s := watcher.(*storage)
+	watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
 	t.Cleanup(func() {
 		cancel()
-		testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit")
+		require.True(t, s.StopAndWaitForWatchers(5*time.Second), "watcher goroutine did not exit")
 	})
 
 	require.NoError(t, other.Set(key, "external"))
@@ -146,14 +147,10 @@ func Test_WatchFileForWritesByOtherProcesses_FiresCallbackForValuesWrittenByAnot
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	select {
-	case <-done:
-		t.Fatal("watcher goroutine exited before context cancellation")
-	default:
-	}
+	require.False(t, s.StopAndWaitForWatchers(20*time.Millisecond), "watcher goroutine exited before context cancellation")
 
 	cancel()
-	testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit after context cancellation")
+	require.True(t, s.StopAndWaitForWatchers(5*time.Second), "watcher goroutine did not exit after context cancellation")
 }
 
 func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(t *testing.T) {
@@ -167,10 +164,10 @@ func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(
 	watcher.RegisterCallback(key, func(_ string, value any) { received <- value })
 
 	ctx, cancel := context.WithCancel(t.Context())
-	done := watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
 	t.Cleanup(func() {
 		cancel()
-		testsupport.RequireEventuallyClosed(t, done, 5*time.Second, time.Millisecond, "watcher goroutine did not exit")
+		require.True(t, watcher.(*storage).StopAndWaitForWatchers(5*time.Second), "watcher goroutine did not exit")
 	})
 
 	select {
@@ -187,7 +184,35 @@ func Test_WatchFileForWritesByOtherProcesses_DoesNotFireForValuesPresentAtStart(
 	assert.Equal(t, "external", value)
 }
 
-func Test_WatchFileForWritesByOtherProcesses_CanceledContextReturnsClosedChannel(t *testing.T) {
+func Test_WatchFileForWritesByOtherProcesses_CanceledContextDoesNotStartWatcher(t *testing.T) {
+	file := filepath.Join(t.TempDir(), testsupport.PathSafeTestName(t))
+	require.NoError(t, os.WriteFile(file, []byte(`{"token":"existing"}`), 0o644))
+
+	received := make(chan any, 1)
+	watcher, err := NewStorageWithCallbacks(WithStorageFile(file))
+	require.NoError(t, err)
+	watcher.RegisterCallback("token", func(_ string, value any) { received <- value })
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	watcher.WatchFileForWritesByOtherProcesses(canceledCtx, 10*time.Millisecond)
+
+	s := watcher.(*storage)
+	require.True(t, s.StopAndWaitForWatchers(time.Second), "StopAndWaitForWatchers must return true immediately for a canceled context")
+
+	s.mutex.RLock()
+	_, remembered := s.valuesKnownToThisProcess["token"]
+	s.mutex.RUnlock()
+	assert.False(t, remembered, "rememberCurrentValues must not run when context is already canceled")
+
+	other, err := NewStorageWithCallbacks(WithStorageFile(file))
+	require.NoError(t, err)
+	require.NoError(t, other.Set("token", "external"))
+	testsupport.RequireNeverReceive(t, received, 50*time.Millisecond, time.Millisecond, "canceled watcher must not fire callbacks")
+}
+
+func Test_WatchFileForWritesByOtherProcesses_NilContextDoesNotPanicOrStartWatcher(t *testing.T) {
 	file := filepath.Join(t.TempDir(), testsupport.PathSafeTestName(t))
 	require.NoError(t, os.WriteFile(file, []byte(`{"token":"existing"}`), 0o644))
 
@@ -195,23 +220,46 @@ func Test_WatchFileForWritesByOtherProcesses_CanceledContextReturnsClosedChannel
 	require.NoError(t, err)
 	watcher.RegisterCallback("token", func(_ string, _ any) {})
 
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-
-	done := watcher.WatchFileForWritesByOtherProcesses(canceledCtx, 10*time.Millisecond)
-
-	select {
-	case _, ok := <-done:
-		require.False(t, ok, "done channel must be closed immediately for a canceled context")
-	default:
-		t.Fatal("expected done channel to be closed immediately for a canceled context")
-	}
+	require.NotPanics(t, func() {
+		watcher.WatchFileForWritesByOtherProcesses(nil, 10*time.Millisecond) //nolint:staticcheck // testing nil context guard
+	})
 
 	s := watcher.(*storage)
+	require.True(t, s.StopAndWaitForWatchers(0), "nil context must not launch watcher goroutine")
+
 	s.mutex.RLock()
 	_, remembered := s.valuesKnownToThisProcess["token"]
 	s.mutex.RUnlock()
-	assert.False(t, remembered, "rememberCurrentValues must not run when context is already canceled")
+	assert.False(t, remembered, "rememberCurrentValues must not run when context is nil")
+}
+
+func Test_WatchFileForWritesByOtherProcesses_AfterStopAndWait_DoesNotStartWatcherOrRememberValues(t *testing.T) {
+	file := filepath.Join(t.TempDir(), testsupport.PathSafeTestName(t))
+	require.NoError(t, os.WriteFile(file, []byte(`{"token":"existing"}`), 0o644))
+
+	received := make(chan any, 1)
+	watcher, err := NewStorageWithCallbacks(WithStorageFile(file))
+	require.NoError(t, err)
+	watcher.RegisterCallback("token", func(_ string, value any) { received <- value })
+
+	s := watcher.(*storage)
+	require.True(t, s.StopAndWaitForWatchers(time.Second))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	watcher.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+
+	require.True(t, s.StopAndWaitForWatchers(0), "no watcher goroutine must launch after StopAndWaitForWatchers")
+
+	s.mutex.RLock()
+	_, remembered := s.valuesKnownToThisProcess["token"]
+	s.mutex.RUnlock()
+	assert.False(t, remembered, "rememberCurrentValues must not run after StopAndWaitForWatchers")
+
+	other, err := NewStorageWithCallbacks(WithStorageFile(file))
+	require.NoError(t, err)
+	require.NoError(t, other.Set("token", "external"))
+	testsupport.RequireNeverReceive(t, received, 50*time.Millisecond, time.Millisecond, "watcher must not fire callbacks after StopAndWaitForWatchers")
 }
 
 func Test_ParallelFileLocking(t *testing.T) {

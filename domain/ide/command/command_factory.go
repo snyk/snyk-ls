@@ -154,7 +154,7 @@ func CreateFromCommandData(
 	case types.ShowScanErrorDetails:
 		return &showScanErrorDetails{command: commandData, srv: srv}, nil
 	case types.UpdateFolderConfig:
-		return &updateFolderConfig{command: commandData, engine: engine, configResolver: configResolver}, nil
+		return &updateFolderConfig{command: commandData, engine: engine, configResolver: configResolver, scanCtx: scanCtx}, nil
 	case types.DismissFeedbackBanner:
 		return &dismissFeedbackBanner{command: commandData, engine: engine}, nil
 	case types.FeedbackBannerInteracted:
