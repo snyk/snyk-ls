@@ -17,25 +17,14 @@
 package command
 
 import (
-	"context"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/workflow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/snyk/snyk-ls/application/config"
-	"github.com/snyk/snyk-ls/domain/ide/workspace"
-	"github.com/snyk/snyk-ls/domain/scanstates"
-	"github.com/snyk/snyk-ls/domain/snyk/persistence"
-	"github.com/snyk/snyk-ls/domain/snyk/scanner"
-	"github.com/snyk/snyk-ls/infrastructure/featureflag"
-	"github.com/snyk/snyk-ls/internal/notification"
-	"github.com/snyk/snyk-ls/internal/observability/performance"
-	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
 )
@@ -170,56 +159,4 @@ func TestTrustWorkspaceFolders_TrustDisabled_NoOp(t *testing.T) {
 
 	trusted := types.GetGlobalSliceFilePath(conf, types.SettingTrustedFolders)
 	assert.Empty(t, trusted, "with trust disabled the command must do nothing")
-}
-
-type trustScanCtxCaptureScanner struct {
-	*scanner.TestScanner
-	captured chan context.Context
-}
-
-func (s *trustScanCtxCaptureScanner) Scan(ctx context.Context, _ types.FilePath, _ types.ScanResultProcessor, _ types.PostAction) {
-	s.captured <- ctx
-}
-
-func TestTrustWorkspaceFolders_UsesInjectedScanCtx(t *testing.T) {
-	engine := testutil.UnitTest(t)
-	conf := engine.GetConfiguration()
-	conf.Set(configresolver.UserGlobalKey(types.SettingTrustEnabled), true)
-
-	sc := &trustScanCtxCaptureScanner{
-		TestScanner: scanner.NewTestScanner(),
-		captured:    make(chan context.Context, 1),
-	}
-	resolver := testutil.DefaultConfigResolver(engine)
-	scanNotifier := scanner.NewMockScanNotifier()
-	scanPersister := persistence.NewNopScanPersister()
-	scanStateAggregator := scanstates.NewNoopStateAggregator()
-	w := workspace.New(conf, engine.GetLogger(), performance.NewInstrumentor(), sc, nil, scanNotifier, notification.NewMockNotifier(), scanPersister, scanStateAggregator, featureflag.NewFakeService(), resolver, engine)
-	f1 := types.PathKey(types.FilePath(t.TempDir()))
-	w.AddFolder(workspace.NewFolder(conf, engine.GetLogger(), f1, "folder-one", sc, nil, scanNotifier, notification.NewMockNotifier(), scanPersister, scanStateAggregator, featureflag.NewFakeService(), resolver, engine))
-	config.SetWorkspace(conf, w)
-	t.Cleanup(func() { require.True(t, w.WaitForScans(5*time.Second)) })
-
-	scanCtx, scanCancel := context.WithCancel(t.Context())
-	defer scanCancel()
-
-	cmd, err := CreateFromCommandData(
-		t.Context(),
-		engine,
-		types.CommandData{CommandId: types.TrustWorkspaceFoldersCommand},
-		nil, nil, nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil,
-		scanCtx,
-	)
-	require.NoError(t, err)
-
-	reqCtx, reqCancel := context.WithCancel(t.Context())
-	_, err = cmd.Execute(reqCtx)
-	require.NoError(t, err)
-	reqCancel()
-
-	gotCtx := testsupport.RequireEventuallyReceive(t, sc.captured, 5*time.Second, time.Millisecond, "trust scan did not start")
-	assert.NoError(t, gotCtx.Err(), "canceling per-request ctx must not cancel trust scan")
-
-	scanCancel()
-	assert.ErrorIs(t, gotCtx.Err(), context.Canceled, "canceling server scanCtx must cancel trust scan")
 }

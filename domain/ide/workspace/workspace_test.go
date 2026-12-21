@@ -17,23 +17,23 @@
 package workspace
 
 import (
-	"context"
 	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/snyk-ls/domain/scanstates"
 	"github.com/snyk/snyk-ls/domain/snyk/persistence"
 	"github.com/snyk/snyk-ls/domain/snyk/scanner"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/snyk/snyk-ls/internal/notification"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
-	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
 	"github.com/snyk/snyk-ls/internal/uri"
@@ -296,149 +296,4 @@ func Test_Folders_ReturnsSortedOrder(t *testing.T) {
 			"iteration %d: Folders() result must be identical to the first call (path order mismatch)",
 			iter)
 	}
-}
-
-type blockingScanner struct {
-	*scanner.TestScanner
-	started     chan struct{}
-	release     chan struct{}
-	startOnce   sync.Once
-	releaseOnce sync.Once
-	called      chan struct{}
-	mu          sync.Mutex
-	returned    bool
-}
-
-func newBlockingScanner() *blockingScanner {
-	return &blockingScanner{
-		TestScanner: scanner.NewTestScanner(),
-		started:     make(chan struct{}),
-		release:     make(chan struct{}),
-		called:      make(chan struct{}, 4),
-	}
-}
-
-func (s *blockingScanner) closeRelease() {
-	s.releaseOnce.Do(func() { close(s.release) })
-}
-
-func (s *blockingScanner) Scan(ctx context.Context, path types.FilePath, processResults types.ScanResultProcessor, postAction types.PostAction) {
-	select {
-	case s.called <- struct{}{}:
-	default:
-	}
-	s.startOnce.Do(func() { close(s.started) })
-	<-s.release
-	s.TestScanner.Scan(ctx, path, processResults, postAction)
-	s.mu.Lock()
-	s.returned = true
-	s.mu.Unlock()
-}
-
-func (s *blockingScanner) hasReturned() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.returned
-}
-
-func newTestWorkspaceWithFolder(t *testing.T, sc scanner.Scanner, trusted bool) (*Workspace, *Folder) {
-	t.Helper()
-	engine := testutil.UnitTest(t)
-	conf := engine.GetConfiguration()
-	logger := engine.GetLogger()
-	resolver := defaultResolver(engine)
-	notifier := notification.NewMockNotifier()
-	scanNotifier := scanner.NewMockScanNotifier()
-	scanStateAggregator := scanstates.NewNoopStateAggregator()
-
-	folderPath := types.PathKey(types.FilePath(t.TempDir()))
-	conf.Set(configresolver.UserGlobalKey(types.SettingTrustEnabled), true)
-	if trusted {
-		conf.Set(configresolver.UserGlobalKey(types.SettingTrustedFolders), []types.FilePath{folderPath})
-	}
-
-	w := New(conf, logger, performance.NewInstrumentor(), sc, nil, scanNotifier, notifier, persistence.NewNopScanPersister(), scanStateAggregator, featureflag.NewFakeService(), resolver, engine)
-	f := NewFolder(conf, logger, folderPath, "test-folder", sc, nil, scanNotifier, notifier, persistence.NewNopScanPersister(), scanStateAggregator, featureflag.NewFakeService(), resolver, engine)
-	w.AddFolder(f)
-	return w, f
-}
-
-func Test_Workspace_WaitForScans_AwaitsStartedScans(t *testing.T) {
-	tests := []struct {
-		name    string
-		trusted bool
-		start   func(w *Workspace, f *Folder, ctx context.Context)
-	}{
-		{
-			name:    "ScanWorkspace",
-			trusted: true,
-			start: func(w *Workspace, _ *Folder, ctx context.Context) {
-				w.ScanWorkspace(ctx)
-			},
-		},
-		{
-			name:    "TrustFoldersAndScan",
-			trusted: false,
-			start: func(w *Workspace, f *Folder, ctx context.Context) {
-				w.TrustFoldersAndScan(ctx, []types.Folder{f})
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sc := newBlockingScanner()
-			defer sc.closeRelease()
-
-			w, f := newTestWorkspaceWithFolder(t, sc, tt.trusted)
-			tt.start(w, f, t.Context())
-
-			testsupport.RequireEventuallyClosed(t, sc.started, 5*time.Second, time.Millisecond, "scan did not start")
-
-			waitResult := make(chan bool, 1)
-			go func() {
-				waitResult <- w.WaitForScans(5 * time.Second)
-			}()
-
-			testsupport.RequireNeverReceive(t, waitResult, 20*time.Millisecond, time.Millisecond, "WaitForScans returned before scan finished")
-			require.False(t, sc.hasReturned())
-
-			sc.closeRelease()
-
-			got := testsupport.RequireEventuallyReceive(t, waitResult, 5*time.Second, time.Millisecond, "WaitForScans did not return after scan finished")
-			require.True(t, got)
-			require.True(t, sc.hasReturned())
-		})
-	}
-}
-
-func Test_Workspace_WaitForScans_ReturnsFalseOnTimeout(t *testing.T) {
-	sc := newBlockingScanner()
-	w, _ := newTestWorkspaceWithFolder(t, sc, true)
-	defer func() {
-		sc.closeRelease()
-		require.True(t, w.WaitForScans(5*time.Second))
-	}()
-
-	w.ScanWorkspace(t.Context())
-	testsupport.RequireEventuallyClosed(t, sc.started, 5*time.Second, time.Millisecond, "scan did not start")
-
-	require.False(t, w.WaitForScans(20*time.Millisecond))
-	require.False(t, sc.hasReturned())
-}
-
-func Test_Workspace_AfterWaitForScans_DoesNotLaunchOrPanic(t *testing.T) {
-	sc := newBlockingScanner()
-	sc.closeRelease()
-	w, f := newTestWorkspaceWithFolder(t, sc, true)
-
-	require.True(t, w.WaitForScans(time.Second))
-
-	require.NotPanics(t, func() {
-		w.ScanWorkspace(t.Context())
-		w.TrustFoldersAndScan(t.Context(), []types.Folder{f})
-	})
-
-	require.True(t, w.WaitForScans(time.Second))
-	testsupport.RequireNeverReceive(t, sc.called, 50*time.Millisecond, time.Millisecond, "scans must not launch after WaitForScans")
 }

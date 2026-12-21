@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"sort"
 	"sync"
-	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/snyk/go-application-framework/pkg/configuration"
@@ -49,9 +48,6 @@ import (
 //     for reads. Never acquire trustStateMutex while holding mutex.
 //  2. trustStateMutex — protects trust-specific state (see below). Always
 //     acquired AFTER mutex is released, never while mutex is held.
-//  3. scanMu — protects scansStopped and serializes scanWg.Add(1) against
-//     WaitForScans. Never acquired while holding mutex or trustStateMutex,
-//     and released before launching folder scans.
 type Workspace struct {
 	mutex        sync.RWMutex
 	folders      map[types.FilePath]types.Folder
@@ -74,9 +70,6 @@ type Workspace struct {
 	featureFlagService  featureflag.Service
 	configResolver      types.ConfigResolverInterface
 	engine              workflow.Engine
-	scanMu              sync.Mutex
-	scansStopped        bool
-	scanWg              sync.WaitGroup
 }
 
 func (w *Workspace) Issues() snyk.IssuesByFile {
@@ -253,48 +246,11 @@ func (w *Workspace) Folders() []types.Folder {
 	return folders
 }
 
-func (w *Workspace) launchFolderScan(ctx context.Context, folder types.Folder) {
-	if ctx.Err() != nil {
-		return
-	}
-	w.scanMu.Lock()
-	if w.scansStopped {
-		w.scanMu.Unlock()
-		return
-	}
-	w.scanWg.Add(1)
-	w.scanMu.Unlock()
-	go func() {
-		defer w.scanWg.Done()
-		folder.ScanFolder(ctx)
-	}()
-}
-
 func (w *Workspace) ScanWorkspace(ctx context.Context) {
 	trusted, _ := w.GetFolderTrust()
 
 	for _, folder := range trusted {
-		w.launchFolderScan(ctx, folder)
-	}
-}
-
-func (w *Workspace) WaitForScans(timeout time.Duration) bool {
-	w.scanMu.Lock()
-	w.scansStopped = true
-	w.scanMu.Unlock()
-
-	done := make(chan struct{})
-	go func() {
-		w.scanWg.Wait()
-		close(done)
-	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return true
-	case <-timer.C:
-		return false
+		go folder.ScanFolder(ctx)
 	}
 }
 
@@ -386,7 +342,7 @@ func (w *Workspace) TrustFoldersAndScan(ctx context.Context, foldersToBeTrusted 
 	}()
 	w.notifier.Send(types.SnykTrustedFoldersParams{TrustedFolders: trustedFolderPaths})
 	for _, f := range foldersToBeTrusted {
-		w.launchFolderScan(ctx, f)
+		go f.ScanFolder(ctx)
 	}
 }
 

@@ -29,7 +29,6 @@ type trustWorkspaceFoldersCommand struct {
 	command        types.CommandData
 	engine         workflow.Engine
 	configResolver types.ConfigResolverInterface
-	scanCtx        context.Context
 }
 
 func (cmd *trustWorkspaceFoldersCommand) Command() types.CommandData {
@@ -91,14 +90,13 @@ func (cmd *trustWorkspaceFoldersCommand) Execute(ctx context.Context) (any, erro
 	// banner is now the sole trust prompt (the modal window/showMessageRequest dialog
 	// was removed), so trusting from it must also scan. (IDE-1882)
 	//
-	// Detach from the per-request command context (which the executor cancels when
-	// Execute returns): prefer the server-lifetime scanCtx so shutdown cancels the
-	// background scan, falling back to context.WithoutCancel(ctx) when scanCtx is nil.
-	scanCtx := cmd.scanCtx
-	if scanCtx == nil {
-		scanCtx = context.WithoutCancel(ctx)
-	}
-	ws.TrustFoldersAndScan(scanCtx, toTrust)
+	// Detach from the command's context: the command executor cancels ctx when
+	// Execute returns, which would kill the un-awaited scan goroutine that
+	// TrustFoldersAndScan spawns (and the tree only re-renders, hiding the banner,
+	// once that scan produces state changes). WithoutCancel keeps any context
+	// values while dropping the cancellation, matching the context.Background()
+	// the other scan commands use for the same reason.
+	ws.TrustFoldersAndScan(context.WithoutCancel(ctx), toTrust)
 	return nil, nil
 }
 

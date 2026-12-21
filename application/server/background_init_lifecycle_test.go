@@ -36,24 +36,16 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/creachadair/jrpc2"
-	"github.com/creachadair/jrpc2/server"
 	sglsp "github.com/sourcegraph/go-lsp"
 	"github.com/stretchr/testify/require"
 
-	"github.com/snyk/snyk-ls/application/config"
-	"github.com/snyk/snyk-ls/domain/ide/workspace"
 	"github.com/snyk/snyk-ls/domain/snyk/scanner"
-	"github.com/snyk/snyk-ls/internal/observability/performance"
-	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
-	"github.com/snyk/snyk-ls/internal/uri"
 )
 
 // lifecycleScanner records the context handed to Init and blocks in Init until that
@@ -62,34 +54,20 @@ import (
 // until something cancels it.
 type lifecycleScanner struct {
 	*scanner.TestScanner
-	blockInit       bool
-	initStarted     chan struct{}
-	release         chan struct{}
-	startOnce       sync.Once
-	scanStarted     chan struct{}
-	scanStartOnce   sync.Once
-	scanCanceled    chan struct{}
-	scanCancelOnce  sync.Once
-	allowPostAction chan struct{}
-	allowScanExit   chan struct{}
+	initStarted chan struct{}
+	release     chan struct{}
+	startOnce   sync.Once
 
 	mu           sync.Mutex
 	initCtx      context.Context
 	initReturned bool
-	scanCtx      context.Context
-	scanReturned bool
 }
 
 func newLifecycleScanner() *lifecycleScanner {
 	return &lifecycleScanner{
-		TestScanner:     scanner.NewTestScanner(),
-		blockInit:       true,
-		initStarted:     make(chan struct{}),
-		release:         make(chan struct{}),
-		scanStarted:     make(chan struct{}),
-		scanCanceled:    make(chan struct{}),
-		allowPostAction: make(chan struct{}),
-		allowScanExit:   make(chan struct{}),
+		TestScanner: scanner.NewTestScanner(),
+		initStarted: make(chan struct{}),
+		release:     make(chan struct{}),
 	}
 }
 
@@ -99,55 +77,16 @@ func (s *lifecycleScanner) Init(ctx context.Context) error {
 	s.mu.Unlock()
 	s.startOnce.Do(func() { close(s.initStarted) })
 
-	if s.blockInit {
-		select {
-		case <-ctx.Done():
-		case <-s.release:
-		case <-time.After(60 * time.Second): // safety net: a test must never hang forever
-		}
+	select {
+	case <-ctx.Done():
+	case <-s.release:
+	case <-time.After(60 * time.Second): // safety net: a test must never hang forever
 	}
 
 	s.mu.Lock()
 	s.initReturned = true
 	s.mu.Unlock()
 	return ctx.Err()
-}
-
-func (s *lifecycleScanner) Scan(ctx context.Context, _ types.FilePath, _ types.ScanResultProcessor, postAction types.PostAction) {
-	s.mu.Lock()
-	s.scanCtx = ctx
-	s.mu.Unlock()
-	s.scanStartOnce.Do(func() { close(s.scanStarted) })
-
-	select {
-	case <-ctx.Done():
-		s.scanCancelOnce.Do(func() { close(s.scanCanceled) })
-	case <-s.release:
-		return
-	case <-time.After(60 * time.Second):
-		return
-	}
-
-	select {
-	case <-s.allowPostAction:
-		if postAction != nil {
-			postAction()
-		}
-	case <-s.release:
-		return
-	case <-time.After(60 * time.Second):
-		return
-	}
-
-	select {
-	case <-s.allowScanExit:
-	case <-s.release:
-	case <-time.After(60 * time.Second):
-	}
-
-	s.mu.Lock()
-	s.scanReturned = true
-	s.mu.Unlock()
 }
 
 func (s *lifecycleScanner) getInitReturned() bool {
@@ -160,18 +99,6 @@ func (s *lifecycleScanner) getInitCtx() context.Context {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.initCtx
-}
-
-func (s *lifecycleScanner) getScanReturned() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.scanReturned
-}
-
-func (s *lifecycleScanner) getScanCtx() context.Context {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.scanCtx
 }
 
 // Test_Shutdown_CancelsAndAwaitsBackgroundInit verifies that shutdown cancels the
@@ -267,182 +194,4 @@ func Test_BackgroundInit_PanicRecovered_ServerSurvives_SignalFires(t *testing.T)
 	var html string
 	require.NoError(t, resp.UnmarshalResult(&html))
 	require.NotEmpty(t, html)
-}
-
-func assertShutdownCancelsAndAwaitsScan(t *testing.T, loc server.Local, recorder *testsupport.JsonRPCRecorder, sc *lifecycleScanner, scanLabel string) {
-	t.Helper()
-
-	testsupport.RequireEventuallyClosed(t, sc.scanStarted, 5*time.Second, time.Millisecond, "%s never started", scanLabel)
-	require.False(t, sc.getScanReturned())
-	scanCtx := sc.getScanCtx()
-	require.NotNil(t, scanCtx)
-	require.NoError(t, scanCtx.Err())
-
-	require.Eventually(t, func() bool {
-		return len(recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
-	}, 5*time.Second, 10*time.Millisecond, "pre-shutdown $/snyk.treeView notification never arrived before %s", scanLabel)
-	recorder.ClearNotificationsByMethod("$/snyk.treeView")
-
-	shutdownDone := make(chan struct{})
-	var shutdownErr error
-	go func() {
-		defer close(shutdownDone)
-		_, shutdownErr = loc.Client.Call(t.Context(), "shutdown", nil)
-	}()
-
-	testsupport.RequireEventuallyClosed(t, sc.scanCanceled, 5*time.Second, time.Millisecond, "shutdown did not cancel %s", scanLabel)
-
-	select {
-	case <-shutdownDone:
-		t.Fatalf("shutdown returned while %s was still exiting", scanLabel)
-	case <-time.After(20 * time.Millisecond):
-	}
-	require.False(t, sc.getScanReturned())
-
-	require.Empty(t, recorder.FindNotificationsByMethod("$/snyk.treeView"), "no $/snyk.treeView notification should arrive before postScanAction runs")
-	close(sc.allowPostAction)
-
-	var notifications []jrpc2.Request
-	require.Eventually(t, func() bool {
-		notifications = recorder.FindNotificationsByMethod("$/snyk.treeView")
-		return len(notifications) > 0
-	}, 2*time.Second, 10*time.Millisecond, "postScanAction $/snyk.treeView notification was not delivered while %s was unwinding", scanLabel)
-
-	var tv types.TreeView
-	require.NoError(t, json.Unmarshal([]byte(notifications[len(notifications)-1].ParamString()), &tv))
-	require.NotEmpty(t, tv.TreeViewHtml)
-
-	select {
-	case <-shutdownDone:
-		t.Fatalf("shutdown returned before %s exited", scanLabel)
-	default:
-	}
-	require.False(t, sc.getScanReturned())
-
-	close(sc.allowScanExit)
-
-	testsupport.RequireEventuallyClosed(t, shutdownDone, 5*time.Second, time.Millisecond, "shutdown did not return after %s exited", scanLabel)
-
-	require.NoError(t, shutdownErr)
-	require.True(t, sc.getScanReturned(), "shutdown must await %s before returning", scanLabel)
-	require.ErrorIs(t, scanCtx.Err(), context.Canceled)
-}
-
-func Test_Shutdown_CancelsAndAwaitsWorkspaceFolderScan(t *testing.T) {
-	engine, tokenService := testutil.UnitTestWithEngine(t)
-	conf := engine.GetConfiguration()
-
-	sc := newLifecycleScanner()
-	sc.blockInit = false
-	defer close(sc.release)
-
-	loc, recorder, deps := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
-	ws := workspace.New(
-		conf, engine.GetLogger(), performance.NewInstrumentor(), sc,
-		deps.HoverService, deps.ScanNotifier, deps.Notifier, deps.ScanPersister,
-		deps.ScanStateAggregator, deps.FeatureFlagService, deps.ConfigResolver, engine,
-	)
-	config.SetWorkspace(conf, ws)
-
-	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 0))
-	require.NoError(t, err)
-	_, err = loc.Client.Call(t.Context(), "initialized", types.InitializedParams{})
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		return conf.GetBool(types.SettingIsLspInitialized)
-	}, 5*time.Second, 10*time.Millisecond)
-
-	require.Eventually(t, func() bool {
-		return len(recorder.FindNotificationsByMethod("$/snyk.treeView")) > 0
-	}, 5*time.Second, 10*time.Millisecond)
-	recorder.ClearNotificationsByMethod("$/snyk.treeView")
-
-	folderDir := t.TempDir()
-	_, err = loc.Client.Call(t.Context(), "workspace/didChangeWorkspaceFolders", types.DidChangeWorkspaceFoldersParams{
-		Event: types.WorkspaceFoldersChangeEvent{
-			Added: []types.WorkspaceFolder{
-				{Name: "added-folder", Uri: uri.PathToUri(types.FilePath(folderDir))},
-			},
-		},
-	})
-	require.NoError(t, err)
-
-	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "workspace folder scan")
-}
-
-func Test_Shutdown_CancelsAndAwaitsInitialWorkspaceScan(t *testing.T) {
-	engine, tokenService := testutil.UnitTestWithEngine(t)
-	conf := engine.GetConfiguration()
-
-	sc := newLifecycleScanner()
-	sc.blockInit = false
-	defer close(sc.release)
-
-	loc, recorder, _ := setupServer(t, engine, tokenService, WithRealDI(), WithScanner(sc))
-
-	_, err := loc.Client.Call(t.Context(), "initialize", buildInitParams(t, 1))
-	require.NoError(t, err)
-	_, err = loc.Client.Call(t.Context(), "initialized", types.InitializedParams{})
-	require.NoError(t, err)
-
-	require.Eventually(t, func() bool {
-		return conf.GetBool(types.SettingIsLspInitialized)
-	}, 5*time.Second, 10*time.Millisecond)
-
-	assertShutdownCancelsAndAwaitsScan(t, loc, recorder, sc, "initial workspace scan")
-}
-
-func Test_BackgroundTasks_AfterWait_DoesNotRunOrPanic(t *testing.T) {
-	tasks := &backgroundTasks{}
-	require.True(t, tasks.wait(time.Second))
-
-	taskRan := make(chan struct{}, 1)
-	watchedRan := false
-	require.NotPanics(t, func() {
-		tasks.goTask(func() { taskRan <- struct{}{} })
-		tasks.startWatched(func() <-chan struct{} {
-			watchedRan = true
-			ch := make(chan struct{})
-			close(ch)
-			return ch
-		})
-	})
-
-	require.False(t, watchedRan)
-	require.True(t, tasks.wait(time.Second))
-	testsupport.RequireNeverReceive(t, taskRan, 50*time.Millisecond, time.Millisecond, "goTask must not run fn after wait")
-}
-
-func Test_BackgroundTasks_WaitReturnsFalseOnTimeout(t *testing.T) {
-	t.Run("blocked goTask", func(t *testing.T) {
-		tasks := &backgroundTasks{}
-		started := make(chan struct{})
-		release := make(chan struct{})
-		defer func() {
-			close(release)
-			require.True(t, tasks.wait(time.Second))
-		}()
-
-		tasks.goTask(func() {
-			close(started)
-			<-release
-		})
-		testsupport.RequireEventuallyClosed(t, started, 5*time.Second, time.Millisecond, "blocked task did not start")
-
-		require.False(t, tasks.wait(20*time.Millisecond))
-	})
-
-	t.Run("blocked startWatched", func(t *testing.T) {
-		tasks := &backgroundTasks{}
-		watchedDone := make(chan struct{})
-		defer func() {
-			close(watchedDone)
-			require.True(t, tasks.wait(time.Second))
-		}()
-
-		tasks.startWatched(func() <-chan struct{} { return watchedDone })
-
-		require.False(t, tasks.wait(20*time.Millisecond))
-	})
 }
