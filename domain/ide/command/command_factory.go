@@ -88,7 +88,7 @@ func CreateFromCommandData(
 	case types.TrustWorkspaceFoldersCommand:
 		// notifier omitted: trust notifications are sent by ws.TrustFoldersAndScan
 		// using the workspace's own notifier — this command needs no separate one.
-		return &trustWorkspaceFoldersCommand{command: commandData, engine: engine, configResolver: configResolver}, nil
+		return &trustWorkspaceFoldersCommand{command: commandData, engine: engine, configResolver: configResolver, scanCtx: scanCtx}, nil
 	case types.GetLearnLesson:
 		return &getLearnLesson{command: commandData, srv: srv, learnService: learnService}, nil
 	case types.OpenLearnLesson:
@@ -154,7 +154,7 @@ func CreateFromCommandData(
 	case types.ShowScanErrorDetails:
 		return &showScanErrorDetails{command: commandData, srv: srv}, nil
 	case types.UpdateFolderConfig:
-		return &updateFolderConfig{command: commandData, engine: engine, configResolver: configResolver}, nil
+		return &updateFolderConfig{command: commandData, engine: engine, configResolver: configResolver, scanCtx: scanCtx}, nil
 	case types.DismissFeedbackBanner:
 		return &dismissFeedbackBanner{command: commandData, engine: engine}, nil
 	case types.FeedbackBannerInteracted:

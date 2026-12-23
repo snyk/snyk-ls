@@ -17,25 +17,28 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/snyk-ls/domain/scanstates"
 	"github.com/snyk/snyk-ls/domain/snyk/persistence"
 	"github.com/snyk/snyk-ls/domain/snyk/scanner"
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
-
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-
 	"github.com/snyk/snyk-ls/internal/notification"
 	"github.com/snyk/snyk-ls/internal/observability/performance"
+	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
+	"github.com/snyk/snyk-ls/internal/types/mock_types"
 	"github.com/snyk/snyk-ls/internal/uri"
 )
 
@@ -296,4 +299,204 @@ func Test_Folders_ReturnsSortedOrder(t *testing.T) {
 			"iteration %d: Folders() result must be identical to the first call (path order mismatch)",
 			iter)
 	}
+}
+
+func newTestWorkspaceWithFolder(t *testing.T, sc scanner.Scanner, trusted bool) (*Workspace, *Folder) {
+	t.Helper()
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+	logger := engine.GetLogger()
+	resolver := defaultResolver(engine)
+	notifier := notification.NewMockNotifier()
+	scanNotifier := scanner.NewMockScanNotifier()
+	scanStateAggregator := scanstates.NewNoopStateAggregator()
+
+	folderPath := types.PathKey(types.FilePath(t.TempDir()))
+	conf.Set(configresolver.UserGlobalKey(types.SettingTrustEnabled), true)
+	if trusted {
+		conf.Set(configresolver.UserGlobalKey(types.SettingTrustedFolders), []types.FilePath{folderPath})
+	}
+
+	w := New(conf, logger, performance.NewInstrumentor(), sc, nil, scanNotifier, notifier, persistence.NewNopScanPersister(), scanStateAggregator, featureflag.NewFakeService(), resolver, engine)
+	f := NewFolder(conf, logger, folderPath, "test-folder", sc, nil, scanNotifier, notifier, persistence.NewNopScanPersister(), scanStateAggregator, featureflag.NewFakeService(), resolver, engine)
+	w.AddFolder(f)
+	return w, f
+}
+
+func Test_Workspace_StopAndWaitForScans_AwaitsStartedScans(t *testing.T) {
+	tests := []struct {
+		name    string
+		trusted bool
+		start   func(w *Workspace, f *Folder, ctx context.Context)
+	}{
+		{
+			name:    "ScanWorkspace",
+			trusted: true,
+			start: func(w *Workspace, _ *Folder, ctx context.Context) {
+				w.ScanWorkspace(ctx)
+			},
+		},
+		{
+			name:    "TrustFoldersAndScan",
+			trusted: false,
+			start: func(w *Workspace, f *Folder, ctx context.Context) {
+				w.TrustFoldersAndScan(ctx, []types.Folder{f})
+			},
+		},
+		{
+			name:    "ScanFolder",
+			trusted: true,
+			start: func(w *Workspace, f *Folder, ctx context.Context) {
+				w.ScanFolder(ctx, f)
+			},
+		},
+		{
+			name:    "ScanFile",
+			trusted: true,
+			start: func(w *Workspace, f *Folder, ctx context.Context) {
+				w.ScanFile(ctx, f, types.FilePath(filepath.Join(string(f.Path()), "main.go")))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := testutil.NewBlockingTestScanner()
+			defer sc.CloseRelease()
+
+			w, f := newTestWorkspaceWithFolder(t, sc, tt.trusted)
+			tt.start(w, f, t.Context())
+
+			testsupport.RequireEventuallyClosed(t, sc.Started, 5*time.Second, time.Millisecond, "scan did not start")
+
+			waitResult := make(chan bool, 1)
+			go func() {
+				waitResult <- w.StopAndWaitForScans(5 * time.Second)
+			}()
+
+			testsupport.RequireNeverReceive(t, waitResult, 20*time.Millisecond, time.Millisecond, "StopAndWaitForScans returned before scan finished")
+			require.False(t, sc.HasReturned())
+
+			sc.CloseRelease()
+
+			got := testsupport.RequireEventuallyReceive(t, waitResult, 5*time.Second, time.Millisecond, "StopAndWaitForScans did not return after scan finished")
+			require.True(t, got)
+			require.True(t, sc.HasReturned())
+		})
+	}
+}
+
+func Test_Workspace_StopAndWaitForScans_ReturnsFalseOnTimeout(t *testing.T) {
+	sc := testutil.NewBlockingTestScanner()
+	w, _ := newTestWorkspaceWithFolder(t, sc, true)
+	defer func() {
+		sc.CloseRelease()
+		require.True(t, w.StopAndWaitForScans(5*time.Second))
+	}()
+
+	w.ScanWorkspace(t.Context())
+	testsupport.RequireEventuallyClosed(t, sc.Started, 5*time.Second, time.Millisecond, "scan did not start")
+
+	require.False(t, w.StopAndWaitForScans(20*time.Millisecond))
+	require.False(t, sc.HasReturned())
+}
+
+func Test_Workspace_AfterStopAndWaitForScans_DoesNotLaunchOrPanic(t *testing.T) {
+	sc := testutil.NewBlockingTestScanner()
+	sc.CloseRelease()
+	w, f := newTestWorkspaceWithFolder(t, sc, true)
+
+	require.True(t, w.StopAndWaitForScans(time.Second))
+
+	require.NotPanics(t, func() {
+		w.ScanWorkspace(t.Context())
+		w.TrustFoldersAndScan(t.Context(), []types.Folder{f})
+		w.ScanFolder(t.Context(), f)
+		w.ScanFile(t.Context(), f, types.FilePath(filepath.Join(string(f.Path()), "main.go")))
+	})
+
+	require.True(t, w.StopAndWaitForScans(time.Second))
+	testsupport.RequireNeverReceive(t, sc.Called, 50*time.Millisecond, time.Millisecond, "scans must not launch after StopAndWaitForScans")
+}
+
+func Test_Workspace_ScanFolderAndScanFile_SkipWhenContextCanceled(t *testing.T) {
+	tests := []struct {
+		name  string
+		start func(w *Workspace, f types.Folder, ctx context.Context)
+	}{
+		{
+			name: "ScanFolder",
+			start: func(w *Workspace, f types.Folder, ctx context.Context) {
+				w.ScanFolder(ctx, f)
+			},
+		},
+		{
+			name: "ScanFile",
+			start: func(w *Workspace, f types.Folder, ctx context.Context) {
+				w.ScanFile(ctx, f, types.FilePath(filepath.Join(string(f.Path()), "main.go")))
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			folderPath := types.PathKey(types.FilePath(t.TempDir()))
+			mockFolder := mock_types.NewMockFolder(ctrl)
+			mockFolder.EXPECT().Path().Return(folderPath).AnyTimes()
+			mockFolder.EXPECT().ScanFolder(gomock.Any()).Times(0)
+			mockFolder.EXPECT().ScanFile(gomock.Any(), gomock.Any()).Times(0)
+
+			w, _ := newTestWorkspaceWithFolder(t, scanner.NewTestScanner(), true)
+
+			canceledCtx, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			tt.start(w, mockFolder, canceledCtx)
+
+			require.True(t, w.StopAndWaitForScans(time.Second))
+		})
+	}
+}
+
+func Test_Workspace_ScanFolderAndScanFile_NilGuards(t *testing.T) {
+	sc := testutil.NewBlockingTestScanner()
+	sc.CloseRelease()
+	w, f := newTestWorkspaceWithFolder(t, sc, true)
+
+	require.NotPanics(t, func() {
+		w.ScanFolder(t.Context(), nil)
+		w.ScanFolder(nil, f) //nolint:staticcheck // testing nil context guard
+		w.ScanFile(t.Context(), nil, "main.go")
+		w.ScanFile(nil, f, "main.go") //nolint:staticcheck // testing nil context guard
+	})
+
+	require.True(t, w.StopAndWaitForScans(time.Second))
+	testsupport.RequireNeverReceive(t, sc.Called, 50*time.Millisecond, time.Millisecond, "nil guards must prevent scan launch")
+}
+
+func Test_Workspace_RunScan(t *testing.T) {
+	w, _ := newTestWorkspaceWithFolder(t, scanner.NewTestScanner(), true)
+
+	assert.False(t, w.RunScan(t.Context(), nil))
+	assert.False(t, w.RunScan(nil, func() {})) //nolint:staticcheck // testing nil context guard
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ran := make(chan struct{}, 1)
+	assert.False(t, w.RunScan(canceledCtx, func() { ran <- struct{}{} }))
+	testsupport.RequireNeverReceive(t, ran, 20*time.Millisecond, time.Millisecond, "canceled context must not run fn")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	require.True(t, w.RunScan(t.Context(), func() {
+		close(started)
+		<-release
+	}))
+	testsupport.RequireEventuallyClosed(t, started, 5*time.Second, time.Millisecond, "RunScan did not launch fn")
+	require.False(t, w.StopAndWaitForScans(20*time.Millisecond))
+
+	close(release)
+	require.True(t, w.StopAndWaitForScans(5*time.Second))
+	assert.False(t, w.RunScan(t.Context(), func() { ran <- struct{}{} }), "RunScan must return false after StopAndWaitForScans")
 }

@@ -18,6 +18,7 @@ package treeview
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/snyk/snyk-ls/infrastructure/featureflag"
 	"github.com/snyk/snyk-ls/internal/notification"
 	"github.com/snyk/snyk-ls/internal/product"
+	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/testutil/workspaceutil"
 	"github.com/snyk/snyk-ls/internal/types"
@@ -308,6 +310,251 @@ func TestTreeScanStateEmitter_Dispose_StopsRenderLoop(t *testing.T) {
 func TestTreeScanStateEmitter_Dispose_NilReceiver(t *testing.T) {
 	var emitter *TreeScanStateEmitter
 	emitter.Dispose()
+	assert.True(t, emitter.DisposeWithTimeout(time.Second))
+}
+
+func TestTreeScanStateEmitter_DisposeWithTimeout_ReturnsFalseOnTimeout(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	notif := &blockingTreeNotifier{
+		Notifier:    notification.NewMockNotifier(),
+		sendStarted: make(chan struct{}),
+		releaseSend: make(chan struct{}),
+	}
+	releaseOnce := sync.Once{}
+	release := func() { releaseOnce.Do(func() { close(notif.releaseSend) }) }
+	defer release()
+
+	emitter, err := NewTreeScanStateEmitter(engine.GetConfiguration(), engine.GetLogger(), notif)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		release()
+		assert.True(t, emitter.DisposeWithTimeout(5*time.Second))
+	})
+
+	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: true})
+	testsupport.RequireEventuallyClosed(t, notif.sendStarted, 5*time.Second, time.Millisecond, "in-flight render did not reach notifier.Send")
+
+	require.False(t, emitter.DisposeWithTimeout(20*time.Millisecond), "DisposeWithTimeout must return false when renderLoop stays blocked past timeout")
+
+	release()
+	require.True(t, emitter.DisposeWithTimeout(5*time.Second), "DisposeWithTimeout must return true once renderLoop exits")
+	require.True(t, emitter.DisposeWithTimeout(0), "subsequent DisposeWithTimeout after exit must return true immediately")
+}
+
+type blockingTreeNotifier struct {
+	notification.Notifier
+	sendStarted      chan struct{}
+	releaseSend      chan struct{}
+	startOnce        sync.Once
+	sendCount        atomic.Int32
+	afterDispose     atomic.Bool
+	sentAfterDispose atomic.Bool
+}
+
+func (n *blockingTreeNotifier) Send(msg any) {
+	if n.afterDispose.Load() {
+		n.sentAfterDispose.Store(true)
+	}
+	if _, ok := msg.(types.TreeView); ok {
+		n.startOnce.Do(func() { close(n.sendStarted) })
+		<-n.releaseSend
+		n.sendCount.Add(1)
+	}
+	n.Notifier.Send(msg)
+}
+
+func TestTreeScanStateEmitter_Dispose_AwaitsInFlightRenderAndBlocksSubsequentEmits(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	notif := &blockingTreeNotifier{
+		Notifier:    notification.NewMockNotifier(),
+		sendStarted: make(chan struct{}),
+		releaseSend: make(chan struct{}),
+	}
+	releaseOnce := sync.Once{}
+	release := func() { releaseOnce.Do(func() { close(notif.releaseSend) }) }
+	defer release()
+
+	emitter, err := NewTreeScanStateEmitter(engine.GetConfiguration(), engine.GetLogger(), notif)
+	require.NoError(t, err)
+	t.Cleanup(emitter.Dispose)
+
+	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: true})
+	testsupport.RequireEventuallyClosed(t, notif.sendStarted, 5*time.Second, time.Millisecond, "in-flight render did not reach notifier.Send")
+
+	disposeDone := make(chan struct{})
+	go func() {
+		emitter.Dispose()
+		close(disposeDone)
+	}()
+
+	select {
+	case <-disposeDone:
+		t.Fatal("Dispose returned while renderLoop was still inside renderPending / notifier.Send")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Synchronously guarantee disposed=true before testing post-dispose Emit rejection,
+	// so flush-on-dispose cannot race with the goroutine above entering Dispose.
+	require.False(t, emitter.DisposeWithTimeout(0))
+
+	// Enqueueing another snapshot while Dispose is waiting must not trigger another render.
+	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: false})
+
+	release()
+	testsupport.RequireEventuallyClosed(t, disposeDone, 5*time.Second, time.Millisecond, "Dispose did not return after in-flight render completed")
+
+	notif.afterDispose.Store(true)
+	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: true})
+	time.Sleep(50 * time.Millisecond)
+
+	assert.False(t, notif.sentAfterDispose.Load(), "notifier.Send must not be called after Dispose returns")
+	assert.Equal(t, int32(1), notif.sendCount.Load(), "only the in-flight render started before Dispose should send")
+}
+
+type sendGate struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+type steppedTreeNotifier struct {
+	notification.Notifier
+	mu      sync.Mutex
+	gates   []*sendGate
+	sent    []types.TreeView
+	callIdx int
+}
+
+func newSteppedTreeNotifier(gateCount int) *steppedTreeNotifier {
+	gates := make([]*sendGate, gateCount)
+	for i := range gates {
+		gates[i] = &sendGate{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+	}
+	return &steppedTreeNotifier{
+		Notifier: notification.NewMockNotifier(),
+		gates:    gates,
+	}
+}
+
+func (n *steppedTreeNotifier) releaseGate(idx int) {
+	n.gates[idx].once.Do(func() { close(n.gates[idx].release) })
+}
+
+func (n *steppedTreeNotifier) releaseAll() {
+	for i := range n.gates {
+		n.releaseGate(i)
+	}
+}
+
+func (n *steppedTreeNotifier) Send(msg any) {
+	if tv, ok := msg.(types.TreeView); ok {
+		n.mu.Lock()
+		idx := n.callIdx
+		n.callIdx++
+		var g *sendGate
+		if idx < len(n.gates) {
+			g = n.gates[idx]
+		}
+		n.mu.Unlock()
+
+		if g != nil {
+			close(g.entered)
+			<-g.release
+		}
+
+		n.mu.Lock()
+		n.sent = append(n.sent, tv)
+		n.mu.Unlock()
+	}
+	n.Notifier.Send(msg)
+}
+
+func (n *steppedTreeNotifier) sentTreeViews() []types.TreeView {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]types.TreeView, len(n.sent))
+	copy(out, n.sent)
+	return out
+}
+
+func TestTreeScanStateEmitter_DisposeWithTimeout_FlushesPreDisposeSnapshotAndRejectsPostDisposeEmit(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+	types.SetGlobalUser(conf, types.SettingSnykCodeEnabled, true)
+	types.SetGlobalUser(conf, types.SettingSnykOssEnabled, true)
+
+	folderPath := types.FilePath("/project-flush-dispose")
+	workspaceutil.SetupWorkspace(t, engine, folderPath)
+	folderKey := types.PathKey(folderPath)
+
+	notif := newSteppedTreeNotifier(2)
+
+	emitter, err := NewTreeScanStateEmitter(conf, engine.GetLogger(), notif)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		notif.releaseAll()
+		assert.True(t, emitter.DisposeWithTimeout(5*time.Second))
+	})
+
+	// Snapshot 1: Code scan in progress -> blocks in gate 0.
+	emitter.Emit(scanstates.StateSnapshot{
+		AnyScanInProgressWorkingDirectory: true,
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			folderKey: {product.ProductCode: true},
+		},
+	})
+	testsupport.RequireEventuallyClosed(t, notif.gates[0].entered, 5*time.Second, time.Millisecond, "in-flight render did not reach notifier.Send")
+
+	// Snapshot 2 (queued BEFORE disposal): Code scan completed -> distinct content ("No issues found", no "Scanning...").
+	emitter.Emit(scanstates.StateSnapshot{
+		AnyScanInProgressWorkingDirectory: false,
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			folderKey: {product.ProductCode: false},
+		},
+	})
+
+	// DisposeWithTimeout(0) marks emitter disposed and returns false immediately while gate 0 is held.
+	require.False(t, emitter.DisposeWithTimeout(0), "DisposeWithTimeout(0) must return false while in-flight render is blocked")
+
+	// Snapshot 3 (queued AFTER disposal started): must be rejected so it cannot overwrite snapshot 2.
+	emitter.Emit(scanstates.StateSnapshot{
+		AnyScanInProgressWorkingDirectory: true,
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			folderKey: {product.ProductOpenSource: true},
+		},
+	})
+
+	disposeResult := make(chan bool, 1)
+	go func() {
+		disposeResult <- emitter.DisposeWithTimeout(5 * time.Second)
+	}()
+
+	// Release snapshot 1 so renderLoop moves on to flush snapshot 2.
+	notif.releaseGate(0)
+
+	select {
+	case <-notif.gates[1].entered:
+	case got := <-disposeResult:
+		t.Fatalf("DisposeWithTimeout returned %v without flushing pre-dispose pending snapshot", got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for flushed pre-dispose snapshot to reach notifier.Send")
+	}
+
+	// DisposeWithTimeout must still be waiting while the flushed snapshot is blocked in notifier.Send.
+	testsupport.RequireNeverReceive(t, disposeResult, 20*time.Millisecond, time.Millisecond, "DisposeWithTimeout returned before flushed snapshot finished sending")
+	require.False(t, emitter.DisposeWithTimeout(20*time.Millisecond), "DisposeWithTimeout must remain bounded if flushed render stalls")
+
+	notif.releaseGate(1)
+	require.True(t, testsupport.RequireEventuallyReceive(t, disposeResult, 5*time.Second, time.Millisecond, "DisposeWithTimeout did not return after flushed snapshot completed"))
+
+	sent := notif.sentTreeViews()
+	require.Len(t, sent, 2, "expected in-flight render plus flushed pre-dispose snapshot")
+	assert.Contains(t, sent[0].TreeViewHtml, "Scanning...", "first render should reflect in-flight Code scan")
+	assert.Contains(t, sent[1].TreeViewHtml, `<span class="tree-label">No issues found</span>`, "flushed snapshot should render completed Code scan state")
+	assert.NotContains(t, sent[1].TreeViewHtml, "Scanning...", "post-dispose snapshot must be rejected and not overwrite pre-dispose snapshot")
 }
 
 func TestAggregateSeverityFilters(t *testing.T) {
