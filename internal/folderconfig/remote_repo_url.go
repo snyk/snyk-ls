@@ -39,10 +39,10 @@ func RemoteRepoUrlOverride(resolver types.ConfigResolverInterface, fc *types.Fol
 	}
 	if fc != nil {
 		if value := remoteRepoUrlFromArgs(resolver.GetStringSlice(types.SettingAdditionalParameters, fc)); value != "" {
-			return value
+			return git.StripSchemeCredentials(value)
 		}
 	}
-	return remoteRepoUrlFromArgs(resolver.GetStringSlice(types.SettingCliAdditionalOssParameters, fc))
+	return git.StripSchemeCredentials(remoteRepoUrlFromArgs(resolver.GetStringSlice(types.SettingCliAdditionalOssParameters, fc)))
 }
 
 // RepoUrlForIgnores is the URL ignores for this folder are keyed on: the override if set,
@@ -55,7 +55,11 @@ func RepoUrlForIgnores(resolver types.ConfigResolverInterface, fc *types.FolderC
 	if fc != nil {
 		contentRoot = string(fc.GetFolderPath())
 	}
-	return git.RepoUrlFromDir(contentRoot)
+	repoUrl, err := git.RepoUrlFromDir(contentRoot)
+	if err != nil {
+		return "", err
+	}
+	return git.StripSchemeCredentials(repoUrl), nil
 }
 
 // remoteRepoUrlFromArgs parses args the way the CLI does, so repeated flags resolve last-wins
