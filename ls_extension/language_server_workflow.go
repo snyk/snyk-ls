@@ -94,6 +94,8 @@ func lsWorkflow(
 	defaultConfig.Set(configuration.CONFIG_CACHE_TTL, configCacheTTL)
 	defaultConfig.Set(configuration.CONFIG_CACHE_DISABLED, false)
 
+	engine.GetNetworkAccess().SetConfiguration(engine.GetConfiguration())
+
 	// In extension mode, the engine is provided by the CLI — use InitEngine with it
 	_, ts := config.InitEngine(engine)
 	conf := engine.GetConfiguration()
