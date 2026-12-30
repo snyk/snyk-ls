@@ -74,6 +74,8 @@ func TestAnalyticsProviderPactV2(t *testing.T) {
 			Body:    map[string]interface{}{},
 		})
 
+	addFeatureFlagEvaluationInteraction(pact, orgUUID)
+
 	// Verify runs the current test case against a Mock Service.
 	if err := pact.Verify(test); err != nil {
 		t.Fatalf("Error on Verify: %v", err)
@@ -129,10 +131,40 @@ func TestAnalyticsPluginInstalled(t *testing.T) {
 			Body:    map[string]interface{}{},
 		})
 
+	addFeatureFlagEvaluationInteraction(pact, orgUUID)
+
 	// Verify runs the current test case against a Mock Service.
 	if err := pact.Verify(test); err != nil {
 		t.Fatalf("Error on Verify: %v", err)
 	}
+}
+
+func addFeatureFlagEvaluationInteraction(pact *dsl.Pact, orgUUID string) {
+	pact.
+		AddInteraction().
+		Given("Analytics data is ready").
+		UponReceiving("A request to evaluate feature flags").
+		WithRequest(dsl.Request{
+			Method: "POST",
+			Path:   dsl.String("/hidden/orgs/" + orgUUID + "/feature_flags/evaluation"),
+			Query:  dsl.MapMatcher{"version": dsl.String("2024-10-15")},
+			Body: map[string]any{
+				"data": map[string]any{
+					"type":       "feature_flags_evaluation",
+					"attributes": dsl.Like(map[string]any{"flags": dsl.EachLike("flag", 1)}),
+				},
+			},
+		}).
+		WillRespondWith(dsl.Response{
+			Status:  200,
+			Headers: dsl.MapMatcher{"Content-Type": dsl.String("application/vnd.api+json")},
+			Body: map[string]any{
+				"data": map[string]any{
+					"type":       "feature_flags_evaluation",
+					"attributes": map[string]any{"flags": []any{}},
+				},
+			},
+		})
 }
 
 // withSenderPlatformFields adds the runtime.platform fields that the analytics sender fills in before posting.
@@ -150,6 +182,7 @@ func withSenderPlatformFields(t *testing.T, body any) map[string]any {
 		"fips":                     dsl.Like(false),
 		"insecure_https":           dsl.Like(false),
 		"network_request_attempts": dsl.Like(1),
+		"profile":                  dsl.Like(false),
 		"proxy":                    dsl.Like(false),
 	}
 	platform["osname"] = dsl.Term("Ubuntu 24.04 LTS", ".+")
