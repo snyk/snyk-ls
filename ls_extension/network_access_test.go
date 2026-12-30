@@ -62,10 +62,9 @@ func Test_ExtensionMode_AuthorizedHttpClientSeesTokenWrittenAfterStartup(t *test
 	require.NoError(t, err)
 	require.NoError(t, engine.Init())
 	engine.GetConfiguration().Set(configuration.AUTHENTICATION_ADDITIONAL_URLS, []string{server.URL})
+	engine.GetConfiguration().Set("v", true)
 
-	invocationConfig := configuration.NewWithOpts(configuration.WithAutomaticEnv())
-	invocationConfig.Set("v", true)
-	_, err = engine.InvokeWithConfig(probeId, invocationConfig)
+	_, err = engine.Invoke(probeId)
 	require.NoError(t, err)
 
 	select {
