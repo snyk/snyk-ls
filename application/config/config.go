@@ -338,25 +338,35 @@ func UpdateApiEndpointsOnConfig(conf configuration.Configuration, snykApiUrl str
 
 // FolderOrganizationFromConfig returns the effective organization for a folder using the given configuration and logger.
 func FolderOrganizationFromConfig(conf configuration.Configuration, folderPath types.FilePath, logger *zerolog.Logger) string {
+	org, _ := FolderOrganizationWithSourceFromConfig(conf, folderPath, logger)
+	return org
+}
+
+// FolderOrganizationWithSourceFromConfig returns the effective organization for a folder
+// and whether that effective organization was chosen in settings by the user.
+// SettingLastSetOrganization decides this for the global organization, because
+// configuration.ORGANIZATION can also hold the account default.
+// conf and logger must not be nil.
+func FolderOrganizationWithSourceFromConfig(conf configuration.Configuration, folderPath types.FilePath, logger *zerolog.Logger) (org string, setByUser bool) {
 	snapshot := types.ReadFolderConfigSnapshot(conf, folderPath)
 
 	if snapshot.OrgSetByUser {
 		if snapshot.PreferredOrg == "" {
-			return types.GetGlobalOrganization(conf)
+			return types.GetGlobalOrganization(conf), types.GetGlobalString(conf, types.SettingLastSetOrganization) != ""
 		}
-		return snapshot.PreferredOrg
+		return snapshot.PreferredOrg, true
 	}
 
 	if snapshot.AutoDeterminedOrg == "" {
 		globalOrg := types.GetGlobalOrganization(conf)
 		logger.Trace().
-			Str("method", "FolderOrganizationFromConfig").
+			Str("method", "FolderOrganizationWithSourceFromConfig").
 			Str("globalOrg", globalOrg).
 			Str("folderPath", string(folderPath)).
 			Msg("AutoDeterminedOrg is empty, falling back to global organization")
-		return globalOrg
+		return globalOrg, types.GetGlobalString(conf, types.SettingLastSetOrganization) != ""
 	}
-	return snapshot.AutoDeterminedOrg
+	return snapshot.AutoDeterminedOrg, false
 }
 
 func IsDevelopment() bool {

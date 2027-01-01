@@ -19,11 +19,17 @@ package server
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -90,6 +96,115 @@ func TestUnifiedTestApiSmokeTest(t *testing.T) {
 			t.Logf("Diagnostics comparison failed:\n%s", compareResult.Report)
 		}
 	})
+}
+
+func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
+	engine := testutil.SmokeTest(t, "", "SMOKE_SHARD_4")
+	setUniqueCliPath(t, engine)
+
+	const retryAfter = 2 * time.Second
+	var mu sync.Mutex
+	type request struct {
+		path string
+		at   time.Time
+	}
+	var requests []request
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, request{path: r.URL.Path, at: time.Now()})
+		isFirst := len(requests) == 1
+		mu.Unlock()
+
+		status, body := http.StatusOK, `{}`
+		switch {
+		case isFirst:
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
+			status, body = http.StatusTooManyRequests, `{"jsonapi":{"version":"1.0"},"errors":[{"status":"429","title":"Too many requests","detail":"x"}]}`
+		case r.URL.Path == "/rest/self":
+			body = `{"jsonapi":{"version":"1.0"},"data":{"type":"user","id":"00000000-0000-0000-0000-000000000002","attributes":{"name":"n","default_org_context":"00000000-0000-0000-0000-000000000003","username":"n","email":"e"}}}`
+		case strings.HasSuffix(r.URL.Path, "/feature_flags/evaluation"):
+			body = `{"jsonapi":{"version":"1.0"},"data":{"id":"a","type":"feature_flags_evaluation","attributes":{"evaluations":[],"evaluated_at":"2026-12-21T13:42:45Z"}}}`
+		}
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		w.WriteHeader(status)
+		_, err := w.Write([]byte(body))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(api.Close)
+
+	home := testutil.TempDirWithRetry(t)
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"} {
+		t.Setenv(name, home)
+	}
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		upperName := strings.ToUpper(name)
+		if strings.HasPrefix(upperName, "SNYK_") || strings.HasPrefix(upperName, "INTERNAL_") {
+			t.Setenv(name, "")
+			require.NoError(t, os.Unsetenv(name))
+		}
+	}
+	t.Setenv("SNYK_API", api.URL)
+	t.Setenv("SNYK_TOKEN", "00000000-0000-0000-0000-000000000001")
+	t.Setenv("SNYK_HTTP_PROTOCOL_UPGRADE", "0")
+
+	projectDir, err := filepath.Abs("testdata")
+	require.NoError(t, err)
+	substituteDepGraphFlow(t, engine, projectDir, "package.json")
+	data, err := engine.Invoke(depGraphWorkFlowID)
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	payload, ok := data[0].GetPayload().([]byte)
+	require.True(t, ok)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, len(requests), 2, "CLI did not retry the throttled request")
+	require.Equal(t, requests[0].path, requests[1].path, "CLI did not retry the throttled request")
+	require.GreaterOrEqual(t, requests[1].at.Sub(requests[0].at), retryAfter, "CLI did not wait for Retry-After")
+
+	type pkg struct {
+		ID string `json:"id"`
+	}
+	var depGraph struct {
+		PkgManager struct {
+			Name string `json:"name"`
+		} `json:"pkgManager"`
+		Pkgs []pkg `json:"pkgs"`
+	}
+	require.NoErrorf(t, json.Unmarshal(payload, &depGraph), "depgraph payload is not valid JSON:\n%s", payload)
+	assert.Equal(t, "npm", depGraph.PkgManager.Name)
+	assert.Contains(t, depGraph.Pkgs, pkg{ID: "lodash@4.17.4"})
+}
+
+func TestSubstituteDepGraphFlow_CLIFailure_ReturnsBothStreams(t *testing.T) {
+	tests := []struct {
+		name          string
+		exitCode      string
+		wantErr       string
+		wantExitError bool
+	}{
+		{name: "exit 0 with non-JSON stdout", exitCode: "0", wantErr: "not valid JSON"},
+		{name: "non-zero exit", exitCode: "3", wantErr: "exit status 3", wantExitError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := testutil.UnitTest(t)
+			testBinary, err := os.Executable()
+			require.NoError(t, err)
+			engine.GetConfiguration().Set(configresolver.UserGlobalKey(types.SettingCliPath), testBinary)
+			t.Setenv(fakeCLIExitCodeEnvVar, tt.exitCode)
+
+			substituteDepGraphFlow(t, engine, t.TempDir(), "package.json")
+			_, err = engine.Invoke(depGraphWorkFlowID)
+
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.ErrorContains(t, err, "stdout: "+fakeCLIStdout)
+			assert.ErrorContains(t, err, "stderr: "+fakeCLIStderr)
+			var exitErr *exec.ExitError
+			assert.Equal(t, tt.wantExitError, errors.As(err, &exitErr))
+		})
+	}
 }
 
 func runOSSComparisonTest(t *testing.T, unifiedScan bool, dir string) []types.Diagnostic {

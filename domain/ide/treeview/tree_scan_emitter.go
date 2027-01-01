@@ -62,7 +62,7 @@ func NewTreeScanStateEmitter(conf configuration.Configuration, logger *zerolog.L
 		notifier:     n,
 		conf:         conf,
 		logger:       logger,
-		builder:      NewTreeBuilder(GlobalExpandState()),
+		builder:      NewTreeBuilder(logger, GlobalExpandState()),
 		renderer:     renderer,
 		renderSignal: make(chan struct{}, 1),
 		done:         make(chan struct{}),

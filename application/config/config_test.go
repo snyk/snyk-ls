@@ -844,6 +844,89 @@ func Test_FolderOrganizationFromConfig(t *testing.T) {
 	})
 }
 
+func Test_FolderOrganizationWithSourceFromConfig(t *testing.T) {
+	const globalOrg = "00000000-0000-0000-0000-000000000099"
+
+	tests := []struct {
+		name               string
+		preferredOrg       string
+		autoDeterminedOrg  string
+		folderOrgSetByUser bool
+		globalOrgSetByUser bool
+		wantOrg            string
+		wantSetByUser      bool
+	}{
+		{
+			name:               "folder preferred org stays chosen in settings",
+			preferredOrg:       "folder-user-org",
+			folderOrgSetByUser: true,
+			globalOrgSetByUser: false,
+			wantOrg:            "folder-user-org",
+			wantSetByUser:      true,
+		},
+		{
+			name:               "folder auto-determined org stays auto-selected",
+			autoDeterminedOrg:  "folder-auto-org",
+			folderOrgSetByUser: false,
+			globalOrgSetByUser: true,
+			wantOrg:            "folder-auto-org",
+			wantSetByUser:      false,
+		},
+		{
+			name:               "auto-org fallback with global org set by user",
+			folderOrgSetByUser: false,
+			globalOrgSetByUser: true,
+			wantOrg:            globalOrg,
+			wantSetByUser:      true,
+		},
+		{
+			name:               "auto-org fallback with account default global org",
+			folderOrgSetByUser: false,
+			globalOrgSetByUser: false,
+			wantOrg:            globalOrg,
+			wantSetByUser:      false,
+		},
+		{
+			name:               "empty preferred org fallback with global org set by user",
+			folderOrgSetByUser: true,
+			globalOrgSetByUser: true,
+			wantOrg:            globalOrg,
+			wantSetByUser:      true,
+		},
+		{
+			name:               "empty preferred org fallback with account default global org",
+			folderOrgSetByUser: true,
+			globalOrgSetByUser: false,
+			wantOrg:            globalOrg,
+			wantSetByUser:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, _ := initEngineForConfigTest(t)
+			conf := engine.GetConfiguration()
+			logger := engine.GetLogger()
+			folderPath := types.FilePath(t.TempDir())
+
+			if tc.globalOrgSetByUser {
+				SetOrganization(conf, globalOrg)
+			} else {
+				ResetOrganization(conf)
+				conf.Set(configuration.ORGANIZATION, globalOrg)
+			}
+			types.SetPreferredOrgAndOrgSetByUser(conf, folderPath, tc.preferredOrg, tc.folderOrgSetByUser)
+			if tc.autoDeterminedOrg != "" {
+				types.SetFolderMetadataSetting(conf, folderPath, types.SettingAutoDeterminedOrg, tc.autoDeterminedOrg)
+			}
+
+			org, setByUser := FolderOrganizationWithSourceFromConfig(conf, folderPath, logger)
+			assert.Equal(t, tc.wantOrg, org)
+			assert.Equal(t, tc.wantSetByUser, setByUser)
+		})
+	}
+}
+
 func Test_GetFolderConfigFromEngine(t *testing.T) {
 	engine, _ := initEngineForConfigTest(t)
 

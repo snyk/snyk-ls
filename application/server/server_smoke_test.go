@@ -18,8 +18,10 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -725,15 +727,20 @@ func substituteDepGraphFlow(t *testing.T, engine workflow.Engine, cloneTargetDir
 
 	flagset := workflow.ConfigurationOptionsFromFlagset(pflag.NewFlagSet("", pflag.ContinueOnError))
 	callback := func(invocation workflow.InvocationContext, workflowInputData []workflow.Data) ([]workflow.Data, error) {
-		cmd := exec.CommandContext(t.Context(), types.GetGlobalString(engine.GetConfiguration(), types.SettingCliPath), "depgraph")
+		cmd := exec.CommandContext(t.Context(), types.GetGlobalString(engine.GetConfiguration(), types.SettingCliPath), "depgraph", "--json")
 		cmd.Dir = cloneTargetDirString
 		cmd.Env = os.Environ()
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
 		depGraphJson, err := cmd.Output()
+		if err == nil && !json.Valid(depGraphJson) {
+			err = errors.New("CLI output is not valid JSON")
+		}
 		if err != nil {
 			// Return error instead of t.Fatalf: this callback runs in a background scanner goroutine
 			// that can outlive the test. Since Go 1.24, calling t.Fatal from such a goroutine panics
 			// the entire test binary with "Fail in goroutine after TestX has completed".
-			return nil, fmt.Errorf("couldn't retrieve the depgraph: %w", err)
+			return nil, fmt.Errorf("couldn't retrieve the depgraph: %w\nstdout: %s\nstderr: %s", err, depGraphJson, stderr.String())
 		}
 		depGraphData := workflow.NewData(depGraphDataID, "application/json", depGraphJson)
 		normalisedTargetFile := strings.TrimSpace(displayTargetFile)
