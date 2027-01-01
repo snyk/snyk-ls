@@ -917,8 +917,8 @@ func (s *bddSteps) theEditorReceivesAStructuredAiFixResultForTheIssue() error {
 const (
 	bddPollInterval = 50 * time.Millisecond
 	bddAwaitTimeout = 5 * time.Second
-	// Only ends a hung scan; stays well under go test's default 10m timeout so the step can report its error.
-	bddScanTimeout = 2 * time.Minute
+	// Only ends a hung scan; even if every scan hangs, the suite stays within go test's default 10m timeout.
+	bddScanTimeout = 40 * time.Second
 )
 
 // awaitCondition polls condition until it returns true or bddAwaitTimeout elapses.
