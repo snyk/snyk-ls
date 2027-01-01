@@ -587,12 +587,20 @@ func TestTreeScanStateEmitter_DisposeWithTimeout_SuppressesSendWhenBlockedBefore
 	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: true})
 	testsupport.RequireEventuallyClosed(t, entered, 5*time.Second, time.Millisecond, "render did not reach BuildTree")
 
+	queuedFolder := types.PathKey("/queued-before-timeout")
+	emitter.Emit(scanstates.StateSnapshot{
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			queuedFolder: {product.ProductCode: true},
+		},
+	})
+
 	require.False(t, emitter.DisposeWithTimeout(20*time.Millisecond), "DisposeWithTimeout must return false while BuildTree is blocked")
 
 	closeRelease()
 	require.True(t, emitter.DisposeWithTimeout(5*time.Second), "renderLoop did not exit after BuildTree unblocked")
 
 	require.Empty(t, notif.sentTreeViews(), "render blocked before notifier.Send when dispose timed out must not send afterwards")
+	require.NotContains(t, emitter.builder.productScanStates, queuedFolder, "snapshot queued before the timeout must be dropped without rendering")
 }
 
 func TestAggregateSeverityFilters(t *testing.T) {
