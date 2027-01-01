@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/code-client-go/pkg/code/sast_contract"
+	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/snyk/go-application-framework/pkg/configuration/configresolver"
 	"github.com/snyk/go-application-framework/pkg/local_workflows/ignore_workflow"
 	gafUtils "github.com/snyk/go-application-framework/pkg/utils"
@@ -165,6 +166,18 @@ func (s *bddSteps) register(sc *godog.ScenarioContext) {
 	})
 	sc.Given(`^the workspace folder's organization "([^"]*)" was (auto-selected|chosen in settings)$`, func(org, source string) error {
 		return s.runOnScenarioGoroutine(func() error { return s.theWorkspaceFoldersOrganizationWas(org, source) })
+	})
+	sc.Given(`^the global organization "([^"]*)" was chosen in settings$`, func(org string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theGlobalOrganizationWasChosenInSettings(org) })
+	})
+	sc.Given(`^the account default organization is "([^"]*)"$`, func(org string) error {
+		return s.runOnScenarioGoroutine(func() error { return s.theAccountDefaultOrganizationIs(org) })
+	})
+	sc.Given(`^the workspace folder has no folder-specific organization$`, func() error {
+		return s.runOnScenarioGoroutine(s.theWorkspaceFolderHasNoFolderSpecificOrganization)
+	})
+	sc.Given(`^the workspace folder has auto-selection turned off without a folder organization$`, func() error {
+		return s.runOnScenarioGoroutine(s.theWorkspaceFolderHasAutoSelectionTurnedOffWithoutAFolderOrganization)
 	})
 	sc.Given(`^Snyk Code is not enabled for that organization$`, func() error {
 		return s.runOnScenarioGoroutine(s.snykCodeIsNotEnabledForThatOrganization)
@@ -1013,6 +1026,32 @@ func (s *bddSteps) theWorkspaceFoldersOrganizationWas(org, source string) error 
 	} else {
 		types.SetAutoDeterminedOrg(conf, fileDir, org)
 	}
+	return nil
+}
+
+func (s *bddSteps) theGlobalOrganizationWasChosenInSettings(org string) error {
+	conf := s.engine.GetConfiguration()
+	conf.AddDefaultValue(configuration.ORGANIZATION, nil)
+	config.SetOrganization(conf, org)
+	return nil
+}
+
+func (s *bddSteps) theAccountDefaultOrganizationIs(org string) error {
+	conf := s.engine.GetConfiguration()
+	config.ResetOrganization(conf)
+	conf.AddDefaultValue(configuration.ORGANIZATION, configuration.ImmutableDefaultValueFunction(org))
+	return nil
+}
+
+func (s *bddSteps) theWorkspaceFolderHasNoFolderSpecificOrganization() error {
+	s.deltaFileDir = types.FilePath(s.scenarioT.TempDir())
+	return nil
+}
+
+func (s *bddSteps) theWorkspaceFolderHasAutoSelectionTurnedOffWithoutAFolderOrganization() error {
+	fileDir := types.FilePath(s.scenarioT.TempDir())
+	s.deltaFileDir = fileDir
+	types.SetPreferredOrgAndOrgSetByUser(s.engine.GetConfiguration(), fileDir, "", true)
 	return nil
 }
 

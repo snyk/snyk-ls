@@ -157,9 +157,7 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 		if cfg != nil {
 			fd.ConsistentIgnoresEnabled = cfg.GetFeatureFlag(featureflag.SnykCodeConsistentIgnores)
 			if conf := cfg.Conf(); conf != nil {
-				snapshot := types.ReadFolderConfigSnapshot(conf, cfg.FolderPath)
-				fd.Organization = config.FolderOrganizationFromConfig(conf, cfg.FolderPath, logger)
-				fd.OrganizationSetByUser = snapshot.OrgSetByUser
+				fd.Organization, fd.OrganizationSetByUser = config.FolderOrganizationWithSourceFromConfig(conf, cfg.FolderPath, logger)
 
 				// Agent Fix is gated per-folder here (each folder's Code node reflects its
 				// own SAST settings). This intentionally differs from the summary panel,
@@ -175,6 +173,7 @@ func (b *TreeBuilder) BuildTree(workspace types.Workspace) TreeViewData {
 				}
 
 				if fd.DeltaEnabled {
+					snapshot := types.ReadFolderConfigSnapshot(conf, cfg.FolderPath)
 					fd.BaseBranch = snapshot.BaseBranch
 					fd.LocalBranches = snapshot.LocalBranches
 					fd.ReferenceFolderPath = string(snapshot.ReferenceFolderPath)
