@@ -1779,9 +1779,9 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				product:               product.ProductCode,
 				issueType:             product.FilterableIssueTypeCodeSecurity,
 				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
-				organization:          "6f1c2b9e3a4d4e5f8a7b9c0d1e2f3a4b",
+				organization:          "deadbeefdeadbeefdeadbeefdeadbeef",
 				organizationSetByUser: false,
-				wantExact:             "Code Security is disabled for your Snyk organization (6f1c2b9e3a4d4e5f8a7b9c0d1e2f3a4b, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+				wantExact:             "Code Security is disabled for your Snyk organization (deadbeefdeadbeefdeadbeefdeadbeef, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
 			},
 			{
 				name:                  "Code with braced 38-char UUID string does not label it as an ID",
