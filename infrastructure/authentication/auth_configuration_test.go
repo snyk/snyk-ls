@@ -142,6 +142,7 @@ func Test_RegisterOAuthStorageBridge_UsesDefaultUnlockedCallback(t *testing.T) {
 		notification.NewNotifier(),
 		testutil.DefaultConfigResolver(engine),
 	).(*AuthenticationServiceImpl)
+	t.Cleanup(service.Shutdown)
 
 	RegisterOAuthStorageBridge(storageWithCallbacks, service)
 

@@ -59,9 +59,8 @@ import (
 // It configures offline unit-test defaults before engine initialization.
 // Caller is responsible for any cleanup needed.
 func NewMinimalEngine() (workflow.Engine, error) {
-	preConf := configuration.NewWithOpts()
+	preConf := newIsolatedPreConf()
 	preConf.Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_STANDALONE)
-	isolateUnitTestPreConf(preConf)
 	engine := app.CreateAppEngineWithOptions(app.WithConfiguration(preConf))
 	if err := config.InitWorkflows(engine); err != nil {
 		return nil, err
@@ -122,11 +121,17 @@ const (
 	configKeyContributorsEnabled = "internal_snyk_contributors_enabled"
 )
 
-func isolateUnitTestPreConf(preConf configuration.Configuration) {
+func newIsolatedPreConf() configuration.Configuration {
+	preConf := configuration.NewWithOpts()
 	preConf.Set(configuration.API_URL, unitTestAPIURL)
 	preConf.Set(configuration.AUTHENTICATION_TOKEN, unitTestToken)
 	preConf.Set(configuration.ORGANIZATION, unitTestOrg)
 	preConf.Set(configKeyContributorsEnabled, false)
+	return preConf
+}
+
+func newEnvBoundPreConf() configuration.Configuration {
+	return configuration.NewWithOpts(configuration.WithAutomaticEnv())
 }
 
 func UnitTest(t *testing.T) workflow.Engine {
@@ -135,20 +140,11 @@ func UnitTest(t *testing.T) workflow.Engine {
 	return engine
 }
 
-// initStandaloneTestPreEngine enables automatic env binding when configurePreConf is nil; a non-nil callback builds an isolated config.
-func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string, configurePreConf func(configuration.Configuration)) workflow.Engine {
+func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string, preConf configuration.Configuration) workflow.Engine {
 	t.Helper()
-	var opts []configuration.Opts
-	if configurePreConf == nil {
-		opts = append(opts, configuration.WithAutomaticEnv())
-	}
-	preConf := configuration.NewWithOpts(opts...)
 	preConf.Set(types.SettingBinarySearchPaths, binarySearchPaths)
 	preConf.Set(cli_constants.EXECUTION_MODE_KEY, cli_constants.EXECUTION_MODE_VALUE_STANDALONE)
 	preConf.PersistInStorage(folderconfig.ConfigMainKey)
-	if configurePreConf != nil {
-		configurePreConf(preConf)
-	}
 	preEngine := app.CreateAppEngineWithOptions(app.WithConfiguration(preConf))
 	if err := config.InitWorkflows(preEngine); err != nil {
 		t.Fatalf("failed to initialize workflows on pre-configured engine: %v", err)
@@ -162,7 +158,7 @@ func initStandaloneTestPreEngine(t *testing.T, binarySearchPaths []string, confi
 func UnitTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenServiceImpl) {
 	t.Helper()
 	_ = os.Setenv(shellenv.DisableShellEnvLoadingEnvVar, "1") //nolint:usetesting // t.Setenv panics when called from a parallel test (Go 1.25+)
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, isolateUnitTestPreConf))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, newIsolatedPreConf()))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
@@ -202,7 +198,7 @@ func RealHTTPTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenService
 	if token == "" {
 		t.Skip("SNYK_TOKEN is not set; real-HTTP test requires credentials")
 	}
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, nil))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, newEnvBoundPreConf()))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
@@ -312,7 +308,7 @@ func prepareTestHelper(t *testing.T, envVar string, tokenSecretName string) (wor
 		t.SkipNow()
 	}
 
-	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, nil))
+	engine, ts := config.InitEngine(initStandaloneTestPreEngine(t, []string{}, newEnvBoundPreConf()))
 	conf := engine.GetConfiguration()
 	logger := engine.GetLogger()
 
