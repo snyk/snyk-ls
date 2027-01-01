@@ -59,14 +59,23 @@ type failResult struct {
 	msg           string
 }
 
-func captureFail(fn func(rt testingHelperT)) failResult {
+const hangTimeout = 5 * time.Second
+
+func captureFail(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)) failResult {
+	t.Helper()
+
 	rt := &recordingT{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		fn(rt)
 	}()
-	<-done
+
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		t.Fatalf("captured assertion did not complete within %v", timeout)
+	}
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
@@ -77,13 +86,19 @@ func captureFail(fn func(rt testingHelperT)) failResult {
 	}
 }
 
-func runExpectFail(t *testing.T, fn func(rt testingHelperT)) string {
+func runExpectFailWithin(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)) string {
 	t.Helper()
 
-	res := captureFail(fn)
+	res := captureFail(t, timeout, fn)
 	require.True(t, res.failed, "expected assertion to fail")
 	require.True(t, res.failNowCalled, "expected FailNow to be called")
 	return res.msg
+}
+
+func runExpectFail(t *testing.T, fn func(rt testingHelperT)) string {
+	t.Helper()
+
+	return runExpectFailWithin(t, hangTimeout, fn)
 }
 
 func TestRequireNeverReceive_DoesNotStealSubsequentValue(t *testing.T) {
@@ -248,7 +263,9 @@ func TestRequireEventuallyReceive(t *testing.T) {
 	})
 }
 
-func startContinuousProducers(ch chan<- int, count int) (stop func(), sent *atomic.Int64) {
+func startContinuousProducers(t *testing.T, ch chan<- int, count int) (stop func(), sent *atomic.Int64) {
+	t.Helper()
+
 	stopCh := make(chan struct{})
 	ready := make(chan struct{}, count)
 	sent = &atomic.Int64{}
@@ -268,8 +285,15 @@ func startContinuousProducers(ch chan<- int, count int) (stop func(), sent *atom
 			}
 		}()
 	}
+
+	startTimeout := time.After(hangTimeout)
 	for range count {
-		<-ready
+		select {
+		case <-ready:
+		case <-startTimeout:
+			close(stopCh)
+			t.Fatalf("continuous producers did not start within %v", hangTimeout)
+		}
 	}
 	time.Sleep(5 * time.Millisecond)
 
@@ -348,31 +372,17 @@ func TestRequireEventuallyClosed(t *testing.T) {
 				ch := make(chan int, 2)
 				ch <- 1
 				ch <- 2
-				stopProducers, extraSent := startContinuousProducers(ch, 16)
+				stopProducers, extraSent := startContinuousProducers(t, ch, 16)
 				defer stopProducers()
 
-				done := make(chan failResult, 1)
-				go func() {
-					done <- captureFail(func(rt testingHelperT) {
-						requireEventuallyClosed(rt, ch, waitFor, "continuous %v", waitFor)
-					})
-				}()
-
-				select {
-				case res := <-done:
-					stopProducers()
-					require.True(t, res.failed, "expected assertion to fail for waitFor=%v", waitFor)
-					require.True(t, res.failNowCalled, "expected FailNow to be called for waitFor=%v", waitFor)
-					assert.Contains(t, res.msg, "Condition never satisfied")
-					assert.Contains(t, res.msg, fmt.Sprintf("continuous %v", waitFor))
-					assert.LessOrEqual(t, extraSent.Load(), int64(cap(ch)+1),
-						"pre-timer drain must be bounded to cap(ch)+1 iterations for waitFor=%v", waitFor)
-				case <-time.After(time.Second):
-					stopProducers()
-					close(ch)
-					<-done
-					t.Fatalf("requireEventuallyClosed hung with continuous producer for waitFor=%v", waitFor)
-				}
+				msg := runExpectFailWithin(t, time.Second, func(rt testingHelperT) {
+					requireEventuallyClosed(rt, ch, waitFor, "continuous %v", waitFor)
+				})
+				stopProducers()
+				assert.Contains(t, msg, "Condition never satisfied")
+				assert.Contains(t, msg, fmt.Sprintf("continuous %v", waitFor))
+				assert.LessOrEqual(t, extraSent.Load(), int64(cap(ch)+1),
+					"pre-timer drain must be bounded to cap(ch)+1 iterations for waitFor=%v", waitFor)
 			}()
 		}
 	})
@@ -381,29 +391,15 @@ func TestRequireEventuallyClosed(t *testing.T) {
 		ch := make(chan int, 2)
 		ch <- 1
 		ch <- 2
-		stopProducers, extraSent := startContinuousProducers(ch, 16)
+		stopProducers, extraSent := startContinuousProducers(t, ch, 16)
 		defer stopProducers()
 
-		done := make(chan failResult, 1)
-		go func() {
-			done <- captureFail(func(rt testingHelperT) {
-				requireEventuallyClosed(rt, ch, 10*time.Millisecond, "continuous timeout")
-			})
-		}()
-
-		select {
-		case res := <-done:
-			stopProducers()
-			require.True(t, res.failed, "expected assertion to fail")
-			require.True(t, res.failNowCalled, "expected FailNow to be called")
-			assert.Contains(t, res.msg, "Condition never satisfied")
-			assert.Contains(t, res.msg, "continuous timeout")
-			require.Greater(t, extraSent.Load(), int64(0), "producers must actively send during waitFor")
-		case <-time.After(time.Second):
-			stopProducers()
-			close(ch)
-			<-done
-			t.Fatal("requireEventuallyClosed hung with continuous producer for waitFor=10ms")
-		}
+		msg := runExpectFailWithin(t, time.Second, func(rt testingHelperT) {
+			requireEventuallyClosed(rt, ch, 10*time.Millisecond, "continuous timeout")
+		})
+		stopProducers()
+		assert.Contains(t, msg, "Condition never satisfied")
+		assert.Contains(t, msg, "continuous timeout")
+		require.Greater(t, extraSent.Load(), int64(0), "producers must actively send during waitFor")
 	})
 }
