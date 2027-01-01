@@ -66,10 +66,16 @@ func Test_MockAndCaptureWorkflowInvocation_LateSendAfterCleanup_DoesNotPanic(t *
 	require.NotPanics(t, lateInvoke, "a late analytics send arriving after MockAndCaptureWorkflowInvocation's cleanup must not panic the whole test process")
 }
 
-func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
+func Test_EngineHelpers_IsolationAndEnvBinding(t *testing.T) {
 	var mu sync.Mutex
 	var recorded []string
-	takeRequests := func() []string { mu.Lock(); defer mu.Unlock(); got := recorded; recorded = nil; return got }
+	takeRequests := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		got := recorded
+		recorded = nil
+		return got
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		recorded = append(recorded, r.Method+" "+r.URL.Path)
@@ -120,7 +126,11 @@ func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
 			assert.Contains(t, takeRequests(), "GET /rest/self")
 		})
 		for _, tc := range builders {
-			t.Run(tc.name, func(t *testing.T) { takeRequests(); _ = tc.build(t); assert.Empty(t, takeRequests()) })
+			t.Run(tc.name, func(t *testing.T) {
+				takeRequests()
+				_ = tc.build(t)
+				assert.Empty(t, takeRequests())
+			})
 		}
 		t.Run("contributors_disabled_without_loopback_redirect", func(t *testing.T) {
 			takeRequests()
@@ -131,14 +141,14 @@ func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
 			assert.Empty(t, takeRequests())
 		})
 	})
-	t.Run("ambient_env_vars_do_not_leak_into_isolated_engines", func(t *testing.T) {
+	t.Run("with_all_ambient_env_vars", func(t *testing.T) {
 		t.Setenv("SNYK_API", srv.URL)
 		t.Setenv("SNYK_TOKEN", ambientToken)
 		for k, v := range ambientExtraEnv {
 			t.Setenv(k, v)
 		}
 		for _, tc := range builders {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run(tc.name+"_ignores_env", func(t *testing.T) {
 				takeRequests()
 				conf := tc.build(t).GetConfiguration()
 				assert.Empty(t, takeRequests())
@@ -158,16 +168,23 @@ func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
 			t.Setenv(testsupport.IntegTestEnvVar, "1")
 			t.Setenv(testsupport.SmokeTestEnvVar, "1")
 			t.Setenv(shardEnvVar, "1")
-			smoke := func(t *testing.T) workflow.Engine { t.Helper(); return SmokeTest(t, "", shardEnvVar) }
-			realHTTP := func(t *testing.T) workflow.Engine { t.Helper(); eng, _ := RealHTTPTestWithEngine(t); return eng }
+			smoke := func(t *testing.T) workflow.Engine {
+				t.Helper()
+				return SmokeTest(t, "", shardEnvVar)
+			}
+			realHTTP := func(t *testing.T) workflow.Engine {
+				t.Helper()
+				eng, _ := RealHTTPTestWithEngine(t)
+				return eng
+			}
 			for _, tc := range []struct {
 				name    string
 				build   func(*testing.T) workflow.Engine
 				wantOrg string
 			}{
-				{"RealHTTPTestWithEngine", realHTTP, unitTestOrg},
-				{"IntegTest", IntegTest, ambientOrg},
-				{"SmokeTest", smoke, ambientOrg},
+				{name: "RealHTTPTestWithEngine", build: realHTTP, wantOrg: unitTestOrg},
+				{name: "IntegTest", build: IntegTest, wantOrg: ambientOrg},
+				{name: "SmokeTest", build: smoke, wantOrg: ambientOrg},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					conf := tc.build(t).GetConfiguration()
@@ -176,6 +193,7 @@ func Test_UnitTestEngines_MakeNoAPIRequestsDuringInit(t *testing.T) {
 					assert.Equal(t, tc.wantOrg, conf.GetString(configuration.ORGANIZATION))
 					assert.Equal(t, ambientToken, conf.GetString(configuration.AUTHENTICATION_TOKEN))
 					assert.Equal(t, ambientBearer, conf.GetString(configuration.AUTHENTICATION_BEARER_TOKEN))
+					assert.Equal(t, ambientOAuthJSON, conf.GetString(auth.CONFIG_KEY_OAUTH_TOKEN))
 					assert.Equal(t, ambientMachineID, conf.GetString(machineIDKey))
 					assert.True(t, conf.GetBool(configKeyContributorsEnabled))
 				})

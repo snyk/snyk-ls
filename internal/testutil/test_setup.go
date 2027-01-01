@@ -215,7 +215,7 @@ func RealHTTPTestWithEngine(t *testing.T) (workflow.Engine, *config.TokenService
 	types.SetGlobalUser(conf, types.SettingAuthenticationMethod, string(types.TokenAuthentication))
 	redirectConfigAndDataHome(t, conf, logger)
 	CLIDownloadLockFileCleanUp(t, conf)
-	config.SetOrganization(conf, "00000000-0000-0000-0000-000000000000")
+	config.SetOrganization(conf, unitTestOrg)
 	conf.Set(configuration.ORGANIZATION_SLUG, "test-default-org-slug")
 	conf.Set(code.ConfigurationSastSettings, &sast_contract.SastResponse{SastEnabled: true, LocalCodeEngine: sast_contract.LocalCodeEngine{
 		Enabled: false,

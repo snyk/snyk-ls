@@ -44,7 +44,7 @@ const (
 	testDeviceIDB        = "device-id-b"
 	testInteractionType  = "test"
 	analyticsWaitTimeout = 5 * time.Second
-	callsPerEngine       = 5
+	callsPerOrg          = 5
 )
 
 type analyticsOrgHandler func(r *http.Request, rejectf func(string, ...any)) int
@@ -73,7 +73,11 @@ func setupAnalyticsTest(t *testing.T, orgHandlers map[string]analyticsOrgHandler
 	config.UpdateApiEndpointsOnConfig(engineB.GetConfiguration(), srv.URL)
 	payload, err := json.Marshal(NewAnalyticsEventParam(testInteractionType, nil, ""))
 	require.NoError(t, err)
-	return engineA, engineB, payload, func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(rejections) }
+	return engineA, engineB, payload, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(rejections)
+	}
 }
 
 func waitForChannelClose(t *testing.T, ch <-chan struct{}, label string) {
@@ -164,11 +168,13 @@ func Test_SendAnalyticsToAPI_ConcurrentCallsAreRaceFree(t *testing.T) {
 		testOrgIDA: newDeviceCheckHandler(testDeviceIDA, &hitsA),
 		testOrgIDB: newDeviceCheckHandler(testDeviceIDB, &hitsB),
 	})
-	errs := make(chan error, 2*callsPerEngine)
+	errs := make(chan error, 4*callsPerOrg)
 	var wg sync.WaitGroup
-	for range callsPerEngine {
-		wg.Go(func() { errs <- SendAnalyticsToAPI(engineA, testDeviceIDA, testOrgIDA, payload) })
-		wg.Go(func() { errs <- SendAnalyticsToAPI(engineB, testDeviceIDB, testOrgIDB, payload) })
+	for range callsPerOrg {
+		for _, engine := range []workflow.Engine{engineA, engineB} {
+			wg.Go(func() { errs <- SendAnalyticsToAPI(engine, testDeviceIDA, testOrgIDA, payload) })
+			wg.Go(func() { errs <- SendAnalyticsToAPI(engine, testDeviceIDB, testOrgIDB, payload) })
+		}
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(errs); close(done) }()
@@ -177,6 +183,6 @@ func Test_SendAnalyticsToAPI_ConcurrentCallsAreRaceFree(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Empty(t, getRejections())
-	require.Equal(t, int32(callsPerEngine), hitsA.Load())
-	require.Equal(t, int32(callsPerEngine), hitsB.Load())
+	require.Equal(t, int32(2*callsPerOrg), hitsA.Load())
+	require.Equal(t, int32(2*callsPerOrg), hitsB.Load())
 }
