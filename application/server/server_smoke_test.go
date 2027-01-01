@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -733,6 +734,10 @@ func substituteDepGraphFlow(t *testing.T, engine workflow.Engine, cloneTargetDir
 			// Return error instead of t.Fatalf: this callback runs in a background scanner goroutine
 			// that can outlive the test. Since Go 1.24, calling t.Fatal from such a goroutine panics
 			// the entire test binary with "Fail in goroutine after TestX has completed".
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				return nil, fmt.Errorf("couldn't retrieve the depgraph: %w\nstdout: %s\nstderr: %s", err, depGraphJson, exitErr.Stderr)
+			}
 			return nil, fmt.Errorf("couldn't retrieve the depgraph: %w", err)
 		}
 		depGraphData := workflow.NewData(depGraphDataID, "application/json", depGraphJson)

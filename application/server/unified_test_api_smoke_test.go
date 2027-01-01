@@ -25,8 +25,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,35 +97,47 @@ func TestUnifiedTestApiSmokeTest(t *testing.T) {
 }
 
 func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
-	engine, _ := testutil.SmokeTestWithEngine(t, "", "SMOKE_SHARD_4")
+	engine := testutil.SmokeTest(t, "", "SMOKE_SHARD_4")
 	setUniqueCliPath(t, engine)
 
-	var throttled atomic.Bool
+	const retryAfter = 2 * time.Second
+	var mu sync.Mutex
+	var requestTimes []time.Time
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requestTimes = append(requestTimes, time.Now())
+		isFirst := len(requestTimes) == 1
+		mu.Unlock()
+
 		status, body := http.StatusOK, `{}`
 		switch {
-		case r.URL.Path == "/rest/self" && throttled.CompareAndSwap(false, true):
-			w.Header().Set("Retry-After", "2")
+		case isFirst:
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 			status, body = http.StatusTooManyRequests, `{"jsonapi":{"version":"1.0"},"errors":[{"status":"429","title":"Too many requests","detail":"x"}]}`
 		case r.URL.Path == "/rest/self":
-			body = `{"jsonapi":{"version":"1.0"},"data":{"type":"user","id":"7983f980-e006-4d58-9339-b6787c30d836","attributes":{"name":"n","default_org_context":"9cff56cd-57d1-49b8-9238-69ebfde7142f","username":"n","email":"e"}}}`
+			body = `{"jsonapi":{"version":"1.0"},"data":{"type":"user","id":"00000000-0000-0000-0000-000000000002","attributes":{"name":"n","default_org_context":"00000000-0000-0000-0000-000000000003","username":"n","email":"e"}}}`
 		case strings.HasSuffix(r.URL.Path, "/feature_flags/evaluation"):
 			body = `{"jsonapi":{"version":"1.0"},"data":{"id":"a","type":"feature_flags_evaluation","attributes":{"evaluations":[],"evaluated_at":"2026-12-21T13:42:45Z"}}}`
 		}
 		w.Header().Set("Content-Type", "application/vnd.api+json")
 		w.WriteHeader(status)
-		_, _ = w.Write([]byte(body))
+		_, err := w.Write([]byte(body))
+		assert.NoError(t, err)
 	}))
 	t.Cleanup(api.Close)
 
-	projectDir := testutil.TempDirWithRetry(t)
-	newFileInCurrentDir(t, projectDir, "package.json", `{"name":"a","version":"1.0.0","dependencies":{"ms":"0.7.1"}}`)
-	newFileInCurrentDir(t, projectDir, "package-lock.json", `{"name":"a","version":"1.0.0","lockfileVersion":1,"requires":true,"dependencies":{"ms":{"version":"0.7.1","resolved":"https://registry.npmjs.org/ms/-/ms-0.7.1.tgz","integrity":"sha1-y"}}}`)
-
+	home := testutil.TempDirWithRetry(t)
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, name := range []string{"SNYK_ORG", "SNYK_CFG_ORG", "SNYK_OAUTH_TOKEN", "INTERNAL_OAUTH_TOKEN_STORAGE"} {
+		t.Setenv(name, "")
+	}
 	t.Setenv("SNYK_API", api.URL)
 	t.Setenv("SNYK_TOKEN", "00000000-0000-0000-0000-000000000001")
 	t.Setenv("SNYK_HTTP_PROTOCOL_UPGRADE", "0")
 
+	projectDir, err := filepath.Abs("testdata")
+	require.NoError(t, err)
 	substituteDepGraphFlow(t, engine, projectDir, "package.json")
 	data, err := engine.Invoke(depGraphWorkFlowID)
 	require.NoError(t, err)
@@ -132,8 +145,23 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 	payload, ok := data[0].GetPayload().([]byte)
 	require.True(t, ok)
 
-	require.True(t, throttled.Load(), "server never answered 429")
-	assert.Truef(t, json.Valid(payload), "depgraph payload is not valid JSON:\n%s", payload)
+	mu.Lock()
+	defer mu.Unlock()
+	require.GreaterOrEqual(t, len(requestTimes), 2, "CLI did not retry the throttled request")
+	require.GreaterOrEqual(t, requestTimes[1].Sub(requestTimes[0]), retryAfter, "CLI did not wait for Retry-After")
+
+	type pkg struct {
+		ID string `json:"id"`
+	}
+	var depGraph struct {
+		PkgManager struct {
+			Name string `json:"name"`
+		} `json:"pkgManager"`
+		Pkgs []pkg `json:"pkgs"`
+	}
+	require.NoErrorf(t, json.Unmarshal(payload, &depGraph), "depgraph payload is not valid JSON:\n%s", payload)
+	assert.Equal(t, "npm", depGraph.PkgManager.Name)
+	assert.Contains(t, depGraph.Pkgs, pkg{ID: "lodash@4.17.4"})
 }
 
 func runOSSComparisonTest(t *testing.T, unifiedScan bool, dir string) []types.Diagnostic {
