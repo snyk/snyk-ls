@@ -45,6 +45,7 @@ import (
 	"github.com/snyk/snyk-ls/internal/product"
 	"github.com/snyk/snyk-ls/internal/testsupport"
 	"github.com/snyk/snyk-ls/internal/testutil"
+	"github.com/snyk/snyk-ls/internal/testutil/workspaceutil"
 	"github.com/snyk/snyk-ls/internal/types"
 )
 
@@ -614,4 +615,51 @@ func Test_Shutdown_FlushesFinalPostScanTreeViewBeforeNotifierDispose(t *testing.
 	assert.Contains(t, sent[1].TreeViewHtml, `<span class="tree-label">No issues found</span>`)
 	assert.NotContains(t, sent[1].TreeViewHtml, "Scanning...")
 	assert.Equal(t, 0, sent[1].TotalIssues)
+}
+
+func Test_Shutdown_DoesNotFlushQueuedTreeViewAfterDrainTimeout(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+	types.SetGlobalUser(conf, types.SettingSnykCodeEnabled, true)
+
+	folderPath := types.FilePath(t.TempDir())
+	workspaceutil.SetupWorkspace(t, engine, folderPath)
+	folderKey := types.PathKey(folderPath)
+
+	gatingNotif := newGatingTreeNotifier()
+
+	treeEmitter, err := treeview.NewTreeScanStateEmitter(conf, engine.GetLogger(), gatingNotif)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		gatingNotif.release()
+		assert.True(t, treeEmitter.DisposeWithTimeout(5*time.Second))
+	})
+
+	treeEmitter.Emit(scanstates.StateSnapshot{
+		AnyScanInProgressWorkingDirectory: true,
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			folderKey: {product.ProductCode: true},
+		},
+	})
+	testsupport.RequireEventuallyClosed(t, gatingNotif.scanningSendStarted, 5*time.Second, time.Millisecond, "in-flight Scanning... render never reached notifier.Send")
+
+	// Queue a second snapshot while the first render is stuck in notifier.Send.
+	treeEmitter.Emit(scanstates.StateSnapshot{
+		AnyScanInProgressWorkingDirectory: false,
+		ProductScanStates: map[types.FilePath]map[product.Product]bool{
+			folderKey: {product.ProductCode: false},
+		},
+	})
+
+	ctx := newShutdownTestContext(t, engine, gatingNotif)
+	require.NoError(t, shutdown(ctx, conf, make(chan bool, 1), func() {}, treeEmitter, &concurrency.TaskGroup{}))
+	require.True(t, gatingNotif.isDisposed(), "notifier.DisposeListener() must be called after drain timeout")
+
+	gatingNotif.release()
+	require.True(t, treeEmitter.DisposeWithTimeout(5*time.Second), "renderLoop did not exit after in-flight send was released")
+
+	require.Empty(t, gatingNotif.getSentBeforeDispose(), "no TreeView should have completed sending before notifier disposal")
+	sentAfter := gatingNotif.getSentAfterDispose()
+	require.Len(t, sentAfter, 1, "only the already in-flight send may complete after drain timeout; queued snapshot must not be flushed")
+	assert.Contains(t, sentAfter[0].TreeViewHtml, "Scanning...")
 }

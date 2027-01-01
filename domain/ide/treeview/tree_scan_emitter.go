@@ -47,12 +47,13 @@ type TreeScanStateEmitter struct {
 	builder  *TreeBuilder
 	renderer *TreeHtmlRenderer
 
-	pendingState *scanstates.StateSnapshot
-	disposed     bool
-	renderSignal chan struct{}
-	done         chan struct{}
-	loop         concurrency.TaskGroup
-	disposeOnce  sync.Once
+	pendingState    *scanstates.StateSnapshot
+	disposed        bool
+	sendsSuppressed bool
+	renderSignal    chan struct{}
+	done            chan struct{}
+	loop            concurrency.TaskGroup
+	disposeOnce     sync.Once
 }
 
 // NewTreeScanStateEmitter creates a new TreeScanStateEmitter.
@@ -95,9 +96,7 @@ func (e *TreeScanStateEmitter) Emit(state scanstates.StateSnapshot) {
 
 const defaultDisposeTimeout = 5 * time.Second
 
-// Dispose rejects subsequent Emit calls, flushes any pre-dispose pending
-// snapshot, and waits up to defaultDisposeTimeout for the render loop to exit
-// so no render or notifier send runs after Dispose returns. Safe to call
+// Dispose calls DisposeWithTimeout with defaultDisposeTimeout. Safe to call
 // multiple times, and on a nil receiver: emitter construction is allowed to
 // fail, so owners hold an optional emitter and can dispose it unconditionally.
 func (e *TreeScanStateEmitter) Dispose() {
@@ -106,8 +105,10 @@ func (e *TreeScanStateEmitter) Dispose() {
 
 // DisposeWithTimeout rejects subsequent Emit calls, flushes any pre-dispose
 // pending snapshot, and waits up to timeout for the render loop to exit,
-// returning true if it exited before the timeout. Safe to call multiple times,
-// and on a nil receiver.
+// returning true if it exited in time. On timeout it drops the pending snapshot
+// and suppresses later sends; only a render that already passed the check
+// before notifier.Send can still deliver. Safe to call multiple times, and on a
+// nil receiver.
 func (e *TreeScanStateEmitter) DisposeWithTimeout(timeout time.Duration) bool {
 	if e == nil {
 		return true
@@ -118,7 +119,14 @@ func (e *TreeScanStateEmitter) DisposeWithTimeout(timeout time.Duration) bool {
 		e.mu.Unlock()
 		close(e.done)
 	})
-	return e.loop.StopAndWait(timeout)
+	if e.loop.StopAndWait(timeout) {
+		return true
+	}
+	e.mu.Lock()
+	e.sendsSuppressed = true
+	e.pendingState = nil
+	e.mu.Unlock()
+	return false
 }
 
 func (e *TreeScanStateEmitter) renderLoop() {
@@ -156,6 +164,15 @@ func (e *TreeScanStateEmitter) renderPending() {
 	data.FeedbackBannerInteracted = config.GetFeedbackBannerInteracted(e.conf)
 
 	html := e.renderer.RenderTreeView(data)
+
+	// Do not hold e.mu across Send so DisposeWithTimeout stays bounded if Send blocks.
+	e.mu.Lock()
+	suppressed := e.sendsSuppressed
+	e.mu.Unlock()
+	if suppressed {
+		return
+	}
+
 	e.notifier.Send(types.TreeView{TreeViewHtml: html, TotalIssues: data.TotalIssues})
 }
 

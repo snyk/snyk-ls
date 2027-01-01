@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golang/mock/gomock"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,7 @@ import (
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/testutil/workspaceutil"
 	"github.com/snyk/snyk-ls/internal/types"
+	"github.com/snyk/snyk-ls/internal/types/mock_types"
 )
 
 func TestTreeScanStateEmitter_Emit_SendsTreeViewNotification(t *testing.T) {
@@ -387,15 +389,13 @@ func TestTreeScanStateEmitter_Dispose_AwaitsInFlightRenderAndBlocksSubsequentEmi
 		close(disposeDone)
 	}()
 
+	testsupport.RequireEventuallyClosed(t, emitter.done, 5*time.Second, time.Millisecond, "Dispose did not mark emitter disposed")
+
 	select {
 	case <-disposeDone:
 		t.Fatal("Dispose returned while renderLoop was still inside renderPending / notifier.Send")
 	case <-time.After(20 * time.Millisecond):
 	}
-
-	// Synchronously guarantee disposed=true before testing post-dispose Emit rejection,
-	// so flush-on-dispose cannot race with the goroutine above entering Dispose.
-	require.False(t, emitter.DisposeWithTimeout(0))
 
 	// Enqueueing another snapshot while Dispose is waiting must not trigger another render.
 	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: false})
@@ -516,8 +516,12 @@ func TestTreeScanStateEmitter_DisposeWithTimeout_FlushesPreDisposeSnapshotAndRej
 		},
 	})
 
-	// DisposeWithTimeout(0) marks emitter disposed and returns false immediately while gate 0 is held.
-	require.False(t, emitter.DisposeWithTimeout(0), "DisposeWithTimeout(0) must return false while in-flight render is blocked")
+	disposeResult := make(chan bool, 1)
+	go func() {
+		disposeResult <- emitter.DisposeWithTimeout(5 * time.Second)
+	}()
+	testsupport.RequireEventuallyClosed(t, emitter.done, 5*time.Second, time.Millisecond, "DisposeWithTimeout did not mark emitter disposed")
+	testsupport.RequireNeverReceive(t, disposeResult, 20*time.Millisecond, time.Millisecond, "DisposeWithTimeout returned while in-flight render was blocked")
 
 	// Snapshot 3 (queued AFTER disposal started): must be rejected so it cannot overwrite snapshot 2.
 	emitter.Emit(scanstates.StateSnapshot{
@@ -526,11 +530,6 @@ func TestTreeScanStateEmitter_DisposeWithTimeout_FlushesPreDisposeSnapshotAndRej
 			folderKey: {product.ProductOpenSource: true},
 		},
 	})
-
-	disposeResult := make(chan bool, 1)
-	go func() {
-		disposeResult <- emitter.DisposeWithTimeout(5 * time.Second)
-	}()
 
 	// Release snapshot 1 so renderLoop moves on to flush snapshot 2.
 	notif.releaseGate(0)
@@ -555,6 +554,45 @@ func TestTreeScanStateEmitter_DisposeWithTimeout_FlushesPreDisposeSnapshotAndRej
 	assert.Contains(t, sent[0].TreeViewHtml, "Scanning...", "first render should reflect in-flight Code scan")
 	assert.Contains(t, sent[1].TreeViewHtml, `<span class="tree-label">No issues found</span>`, "flushed snapshot should render completed Code scan state")
 	assert.NotContains(t, sent[1].TreeViewHtml, "Scanning...", "post-dispose snapshot must be rejected and not overwrite pre-dispose snapshot")
+}
+
+func TestTreeScanStateEmitter_DisposeWithTimeout_SuppressesSendWhenBlockedBeforeSend(t *testing.T) {
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enterOnce sync.Once
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+
+	ctrl := gomock.NewController(t)
+	ws := mock_types.NewMockWorkspace(ctrl)
+	ws.EXPECT().Folders().DoAndReturn(func() []types.Folder {
+		enterOnce.Do(func() { close(entered) })
+		<-release
+		return nil
+	}).AnyTimes()
+	config.SetWorkspace(conf, ws)
+
+	notif := newSteppedTreeNotifier(0)
+
+	emitter, err := NewTreeScanStateEmitter(conf, engine.GetLogger(), notif)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		closeRelease()
+		assert.True(t, emitter.DisposeWithTimeout(5*time.Second))
+	})
+
+	emitter.Emit(scanstates.StateSnapshot{AnyScanInProgressWorkingDirectory: true})
+	testsupport.RequireEventuallyClosed(t, entered, 5*time.Second, time.Millisecond, "render did not reach BuildTree")
+
+	require.False(t, emitter.DisposeWithTimeout(20*time.Millisecond), "DisposeWithTimeout must return false while BuildTree is blocked")
+
+	closeRelease()
+	require.True(t, emitter.DisposeWithTimeout(5*time.Second), "renderLoop did not exit after BuildTree unblocked")
+
+	require.Empty(t, notif.sentTreeViews(), "render blocked before notifier.Send when dispose timed out must not send afterwards")
 }
 
 func TestAggregateSeverityFilters(t *testing.T) {
