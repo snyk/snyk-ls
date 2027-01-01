@@ -29,6 +29,7 @@ import (
 	codeClientConfig "github.com/snyk/code-client-go/config"
 	codeClientHTTP "github.com/snyk/code-client-go/http"
 	codeClientObservability "github.com/snyk/code-client-go/observability"
+	"github.com/snyk/code-client-go/pkg/code/sast_contract"
 	"github.com/snyk/code-client-go/sarif"
 	"github.com/snyk/code-client-go/scan"
 	"github.com/snyk/go-application-framework/pkg/configuration"
@@ -337,12 +338,24 @@ func (sc *Scanner) newFilteredFiles(folderConfig *types.FolderConfig, logger zer
 
 	// Spelled out rather than shared with legacyFilteredFiles so this stays a line-for-line mirror of
 	// the code-client-go function above, which is what makes a future diff against that source honest.
-	rules, err := fileFilter.GetRules([]string{".gitignore", ".dcignore", ".snyk"})
+	rules, err := fileFilter.GetRules(getExclusionRuleFiles(types.GetSastSettings(folderConf, folderConfig.FolderPath)))
 	if err != nil {
 		return nil, err
 	}
 
 	return fileFilter.GetFilteredFiles(fileFilter.GetAllFiles(), append(lsDefaultIgnoredRules, rules...)), nil
+}
+
+// getExclusionRuleFiles returns the filenames that the file filter parses exclusion rules from.
+// Rules from .dcignore and .snyk (exclude.code / exclude.global) are loaded unless the
+// organization disables file exclusions. A nil response or unset field keeps the default,
+// which loads both.
+func getExclusionRuleFiles(sastResponse *sast_contract.SastResponse) []string {
+	ruleFiles := []string{".gitignore"}
+	if sastResponse.IsDotSnykFileExcludesEnabled() {
+		ruleFiles = append(ruleFiles, ".dcignore", ".snyk")
+	}
+	return ruleFiles
 }
 
 // legacyFilteredFiles is the pre-CLI-1721 file filtering, for those without the GitIgnoreRespectTrackedFiles FF.

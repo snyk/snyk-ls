@@ -45,9 +45,10 @@ import (
 )
 
 const (
-	tokenSecretNameForRiskScore = "SNYK_TOKEN_OSTEST"
-	FeatureFlagRiskScore        = "internal_snyk_cli_experimental_risk_score"
-	FeatureFlagRiskScoreInCLI   = "internal_snyk_cli_experimental_risk_score_in_cli"
+	tokenSecretNameForRiskScore       = "SNYK_TOKEN_OSTEST"
+	FeatureFlagRiskScore              = "internal_snyk_cli_experimental_risk_score"
+	FeatureFlagRiskScoreInCLI         = "internal_snyk_cli_experimental_risk_score_in_cli"
+	featureFlagOptOutUnifiedTestAPIOs = "internal_snyk_cli_opt_out_unified_test_api_rollout"
 )
 
 func TestUnifiedTestApiSmokeTest(t *testing.T) {
@@ -188,6 +189,7 @@ func setRiskScoreFeatureFlagsFromGafConfig(t *testing.T, engine workflow.Engine,
 	engineConfig := engine.GetConfiguration()
 	engineConfig.Set(FeatureFlagRiskScore, enabled)
 	engineConfig.Set(FeatureFlagRiskScoreInCLI, enabled)
+	engineConfig.Set(featureFlagOptOutUnifiedTestAPIOs, true)
 	folderConfig := config.GetFolderConfigFromEngine(engine, testutil.DefaultConfigResolver(engine), types.FilePath(cloneTargetDirString), engine.GetLogger())
 	folderConfig.SetFeatureFlag("useExperimentalRiskScore", engineConfig.GetBool(FeatureFlagRiskScore))
 	folderConfig.SetFeatureFlag("useExperimentalRiskScoreInCLI", engineConfig.GetBool(FeatureFlagRiskScoreInCLI))

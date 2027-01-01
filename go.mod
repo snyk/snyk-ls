@@ -33,7 +33,7 @@ require (
 	github.com/snyk/cli-extension-dep-graph/v2 v2.20.1
 	github.com/snyk/cli-extension-os-flows v0.0.0-20261019113940-6bd18a6c09b8
 	github.com/snyk/cli-extension-secrets v0.0.0-20261102155850-7868999a9c97
-	github.com/snyk/code-client-go v1.31.9
+	github.com/snyk/code-client-go v1.32.0
 	github.com/snyk/error-catalog-golang-public v0.0.0-20261020120644-f6bd6fc4dac6
 	github.com/snyk/go-application-framework v0.44.0
 	github.com/snyk/studio-mcp v1.15.5

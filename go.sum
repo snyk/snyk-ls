@@ -332,8 +332,8 @@ github.com/snyk/cli-extension-os-flows v0.0.0-20261019113940-6bd18a6c09b8 h1:ZWv
 github.com/snyk/cli-extension-os-flows v0.0.0-20261019113940-6bd18a6c09b8/go.mod h1:cIUMiKwYfBhC/5P0FMWDH/IeeonlAxN4ln5azD5C7Sw=
 github.com/snyk/cli-extension-secrets v0.0.0-20261102155850-7868999a9c97 h1:4DoGBqyfF+GiPxiMNiCRujlsIT6TtLSk3gFjrvCjZg0=
 github.com/snyk/cli-extension-secrets v0.0.0-20261102155850-7868999a9c97/go.mod h1:8DzZMK8deTH2KBbYC5xiiDZgLsRrHQr0Y3B+UGIv3BU=
-github.com/snyk/code-client-go v1.31.9 h1:nq6jDXNe61IKrzsGYGVRkGK4jyU03/AMOxgyqsFs8BM=
-github.com/snyk/code-client-go v1.31.9/go.mod h1:pbQB6jbO//hAmYIcOvnO++R6RSYnGTb3FQm8ZmGBCEo=
+github.com/snyk/code-client-go v1.32.0 h1:f+E2u1HFgC4wBZIqsM+T4DiGjE63u0zUHG+B9AlsvNE=
+github.com/snyk/code-client-go v1.32.0/go.mod h1:w3/ZtOk+LGz0POrbsm+MsJGLFfF1+Zgb01yqPyOGpP4=
 github.com/snyk/dep-graph/go v0.0.0-20260127160647-c836da762c62 h1:kgZNQ5ztI4+n3YKLR5LJbqL8WJmUYgDSbFKREIY79g0=
 github.com/snyk/dep-graph/go v0.0.0-20260127160647-c836da762c62/go.mod h1:hTr91da/4ze2nk9q6ZW1BmfM2Z8rLUZSEZ3kK+6WGpc=
 github.com/snyk/error-catalog-golang-public v0.0.0-20261020120644-f6bd6fc4dac6 h1:gWzibm0WKHfa/Y41aQMzvfIu5NBovxVe+TTmXquhmFA=

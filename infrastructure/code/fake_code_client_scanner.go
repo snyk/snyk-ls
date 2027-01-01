@@ -422,11 +422,41 @@ func (f *FakeCodeScannerClient) UploadAndAnalyze(
 	if repoTarget, ok := target.(*scan.RepositoryTarget); ok {
 		f.RepositoryUrl = repoTarget.GetRepositoryUrl()
 	}
-	var analysisResponse codeClientSarif.SarifResponse
-	responseJson := getSarifResponseJson2(filepath.Base(<-files), f.RepositoryUrl)
-	err := json.Unmarshal([]byte(responseJson), &analysisResponse)
+
+	var allFiles []string
+	for file := range files {
+		allFiles = append(allFiles, file)
+	}
 	f.UploadAndAnalyzeWasCalled = true
-	return &analysisResponse, "", err
+
+	var sourceFiles []string
+	for _, file := range allFiles {
+		if !strings.HasPrefix(filepath.Base(file), ".") {
+			sourceFiles = append(sourceFiles, file)
+		}
+	}
+	if len(sourceFiles) == 0 {
+		if len(allFiles) > 0 {
+			sourceFiles = allFiles[:1]
+		} else {
+			sourceFiles = []string{""}
+		}
+	}
+
+	var analysisResponse codeClientSarif.SarifResponse
+	for i, file := range sourceFiles {
+		var perFile codeClientSarif.SarifResponse
+		responseJson := getSarifResponseJson2(filepath.Base(file), f.RepositoryUrl)
+		if err := json.Unmarshal([]byte(responseJson), &perFile); err != nil {
+			return nil, "", err
+		}
+		if i == 0 {
+			analysisResponse = perFile
+		} else if len(analysisResponse.Sarif.Runs) > 0 && len(perFile.Sarif.Runs) > 0 {
+			analysisResponse.Sarif.Runs[0].Results = append(analysisResponse.Sarif.Runs[0].Results, perFile.Sarif.Runs[0].Results...)
+		}
+	}
+	return &analysisResponse, "", nil
 }
 
 func (f *FakeCodeScannerClient) Upload(context.Context, string, scan.Target, <-chan string, map[string]bool) (bundle.Bundle, error) {
