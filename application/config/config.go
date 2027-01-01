@@ -344,7 +344,7 @@ func FolderOrganizationFromConfig(conf configuration.Configuration, folderPath t
 
 // FolderOrganizationWithSourceFromConfig returns the effective organization for a folder
 // and whether that effective organization was chosen in settings by the user.
-func FolderOrganizationWithSourceFromConfig(conf configuration.Configuration, folderPath types.FilePath, logger *zerolog.Logger) (string, bool) {
+func FolderOrganizationWithSourceFromConfig(conf configuration.Configuration, folderPath types.FilePath, logger *zerolog.Logger) (org string, setByUser bool) {
 	snapshot := types.ReadFolderConfigSnapshot(conf, folderPath)
 
 	if snapshot.OrgSetByUser {
@@ -357,7 +357,7 @@ func FolderOrganizationWithSourceFromConfig(conf configuration.Configuration, fo
 	if snapshot.AutoDeterminedOrg == "" {
 		globalOrg := types.GetGlobalOrganization(conf)
 		logger.Trace().
-			Str("method", "FolderOrganizationFromConfig").
+			Str("method", "FolderOrganizationWithSourceFromConfig").
 			Str("globalOrg", globalOrg).
 			Str("folderPath", string(folderPath)).
 			Msg("AutoDeterminedOrg is empty, falling back to global organization")
