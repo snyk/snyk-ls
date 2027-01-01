@@ -975,9 +975,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 
 			codeNode := findChildByProduct(data.Nodes, product.ProductCode)
 			require.NotNil(t, codeNode)
-			assert.Contains(t, codeNode.Tooltip, "disabled for your Snyk organization")
-			assert.Contains(t, codeNode.Tooltip, tc.wantOrgInTooltip)
-			assert.Contains(t, codeNode.Tooltip, tc.wantSourcePhrase)
+			assert.Contains(t, codeNode.Tooltip, "disabled for your Snyk organization ("+tc.wantOrgInTooltip+", "+tc.wantSourcePhrase+")")
 			assert.NotContains(t, codeNode.Tooltip, tc.wantNotSourcePhrase)
 			assert.Contains(t, codeNode.Tooltip, "org admin")
 		})
