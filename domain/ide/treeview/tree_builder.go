@@ -1003,6 +1003,7 @@ func productDisabledTooltip(p product.Product, scanError string, organization st
 	case utils.ErrSnykCodeNotEnabled, utils.ErrSnykSecretsNotEnabled:
 		organization = strings.TrimSpace(organization)
 		if organization != "" {
+			// uuid.Parse also accepts 32-character hex, which can be an organization name, and braced and URN forms.
 			if len(organization) == 36 {
 				if _, err := uuid.Parse(organization); err == nil {
 					organization = "ID " + organization
