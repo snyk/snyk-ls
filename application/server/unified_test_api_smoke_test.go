@@ -102,11 +102,15 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 
 	const retryAfter = 2 * time.Second
 	var mu sync.Mutex
-	var requestTimes []time.Time
+	type request struct {
+		path string
+		at   time.Time
+	}
+	var requests []request
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		requestTimes = append(requestTimes, time.Now())
-		isFirst := len(requestTimes) == 1
+		requests = append(requests, request{path: r.URL.Path, at: time.Now()})
+		isFirst := len(requests) == 1
 		mu.Unlock()
 
 		status, body := http.StatusOK, `{}`
@@ -127,10 +131,15 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 	t.Cleanup(api.Close)
 
 	home := testutil.TempDirWithRetry(t)
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	for _, name := range []string{"SNYK_ORG", "SNYK_CFG_ORG", "SNYK_OAUTH_TOKEN", "INTERNAL_OAUTH_TOKEN_STORAGE"} {
-		t.Setenv(name, "")
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "LOCALAPPDATA"} {
+		t.Setenv(name, home)
+	}
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "SNYK_") || strings.HasPrefix(name, "INTERNAL_") {
+			t.Setenv(name, "")
+			require.NoError(t, os.Unsetenv(name))
+		}
 	}
 	t.Setenv("SNYK_API", api.URL)
 	t.Setenv("SNYK_TOKEN", "00000000-0000-0000-0000-000000000001")
@@ -147,8 +156,9 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.GreaterOrEqual(t, len(requestTimes), 2, "CLI did not retry the throttled request")
-	require.GreaterOrEqual(t, requestTimes[1].Sub(requestTimes[0]), retryAfter, "CLI did not wait for Retry-After")
+	require.GreaterOrEqual(t, len(requests), 2, "CLI did not retry the throttled request")
+	require.Equal(t, requests[0].path, requests[1].path, "CLI did not retry the throttled request")
+	require.GreaterOrEqual(t, requests[1].at.Sub(requests[0].at), retryAfter, "CLI did not wait for Retry-After")
 
 	type pkg struct {
 		ID string `json:"id"`
