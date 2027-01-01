@@ -22,3 +22,23 @@ Feature: Snyk Code disabled tooltip names the organization
     And Snyk Code is not enabled for that organization
     When the editor asks for the issue tree view
     Then the Code node tooltip starts with "Code Security is disabled for your Snyk organization (acme-org, chosen in settings)"
+
+  # maps: FRG-566-M2
+  Scenario: The tooltip reports chosen in settings when falling back to a global organization chosen in settings
+    Given a running language server
+    And the editor sends the initialize request
+    And the global organization "acme-org" was chosen in settings
+    And the workspace folder has no folder-specific organization
+    And Snyk Code is not enabled for that organization
+    When the editor asks for the issue tree view
+    Then the Code node tooltip starts with "Code Security is disabled for your Snyk organization (acme-org, chosen in settings)"
+
+  # maps: FRG-566-M1
+  Scenario: The tooltip reports auto-selected when falling back to the account default global organization
+    Given a running language server
+    And the editor sends the initialize request
+    And the account default organization is "acme-org"
+    And the workspace folder has auto-selection turned off without a folder organization
+    And Snyk Code is not enabled for that organization
+    When the editor asks for the issue tree view
+    Then the Code node tooltip starts with "Code Security is disabled for your Snyk organization (acme-org, auto-selected)"
