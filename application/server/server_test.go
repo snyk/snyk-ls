@@ -225,6 +225,7 @@ func setupServer(
 		deps.AuthenticationService.SetProvider(cfg.authProviderOverride)
 	}
 
+	// FakeInstaller writes to the CLI path, so fake dependencies must not get the shared one.
 	if cfg.useRealDI {
 		setUniqueCliPath(t, engine)
 	}
