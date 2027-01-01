@@ -53,15 +53,9 @@ func (r *recordingT) FailNow() {
 	runtime.Goexit()
 }
 
-type failResult struct {
-	failed        bool
-	failNowCalled bool
-	msg           string
-}
-
 const hangTimeout = 5 * time.Second
 
-func captureFail(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)) failResult {
+func runExpectFailWithin(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)) string {
 	t.Helper()
 
 	rt := &recordingT{}
@@ -74,25 +68,14 @@ func captureFail(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)
 	select {
 	case <-done:
 	case <-time.After(timeout):
-		t.Fatalf("captured assertion did not complete within %v", timeout)
+		t.Fatalf("expected assertion to fail within %v, but it is still running", timeout)
 	}
 
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	return failResult{
-		failed:        rt.failed,
-		failNowCalled: rt.failNowCalled,
-		msg:           strings.Join(rt.messages, "\n"),
-	}
-}
-
-func runExpectFailWithin(t *testing.T, timeout time.Duration, fn func(rt testingHelperT)) string {
-	t.Helper()
-
-	res := captureFail(t, timeout, fn)
-	require.True(t, res.failed, "expected assertion to fail")
-	require.True(t, res.failNowCalled, "expected FailNow to be called")
-	return res.msg
+	require.True(t, rt.failed, "expected assertion to fail")
+	require.True(t, rt.failNowCalled, "expected FailNow to be called")
+	return strings.Join(rt.messages, "\n")
 }
 
 func runExpectFail(t *testing.T, fn func(rt testingHelperT)) string {
