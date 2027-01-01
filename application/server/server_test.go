@@ -225,7 +225,11 @@ func setupServer(
 		deps.AuthenticationService.SetProvider(cfg.authProviderOverride)
 	}
 
-	setUniqueCliPath(t, engine)
+	if cfg.useRealDI {
+		setUniqueCliPath(t, engine)
+	} else {
+		setPerTestCliPath(t, engine)
+	}
 
 	jsonRPCRecorder := &testsupport.JsonRPCRecorder{}
 	loc := startServer(engine, tokenService, cfg.callbackFn, jsonRPCRecorder, deps, cfg.concurrency)
@@ -599,6 +603,42 @@ func Test_initialized_shouldInitializeAndTriggerCliDownload(t *testing.T) {
 	// goroutine.
 	types.WaitForLspInitialized(engine.GetConfiguration())
 	assert.Equal(t, 1, deps.Installer.(*install.FakeInstaller).Installs())
+}
+
+func Test_setupServer_FakeDIDoesNotWriteSharedCLIPath(t *testing.T) {
+	prevSharedCLIPath := sharedCLIPath
+	t.Cleanup(func() { sharedCLIPath = prevSharedCLIPath })
+
+	sharedPath := filepath.Join(t.TempDir(), "snyk-shared")
+	sharedCLIPath = sharedPath
+
+	t.Run("fake DI leaves absent shared CLI path untouched during initialize", func(t *testing.T) {
+		engine, tokenService := testutil.UnitTestWithEngine(t)
+		loc, _, deps := setupServer(t, engine, tokenService)
+
+		initOpts := types.InitializationOptions{
+			Settings: map[string]*types.ConfigSetting{
+				types.SettingAutomaticDownload: {Value: true, Changed: true},
+			},
+		}
+		_, err := loc.Client.Call(t.Context(), "initialize", types.InitializeParams{InitializationOptions: initOpts})
+		require.NoError(t, err)
+		_, err = loc.Client.Call(t.Context(), "initialized", nil)
+		require.NoError(t, err)
+
+		types.WaitForLspInitialized(engine.GetConfiguration())
+
+		assert.Equal(t, 1, deps.Installer.(*install.FakeInstaller).Installs())
+		_, statErr := os.Stat(sharedPath)
+		assert.True(t, os.IsNotExist(statErr), "fake-DI server must not create or overwrite sharedCLIPath %q", sharedPath)
+	})
+
+	t.Run("real DI uses shared CLI path", func(t *testing.T) {
+		engine, tokenService := testutil.UnitTestWithEngine(t)
+		setupServer(t, engine, tokenService, WithRealDI())
+
+		assert.Equal(t, sharedPath, types.GetGlobalString(engine.GetConfiguration(), types.SettingCliPath))
+	})
 }
 
 func codeLensInitParams(t *testing.T, dir types.FilePath) types.InitializeParams {

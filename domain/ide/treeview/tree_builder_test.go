@@ -907,8 +907,8 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			orgSetByUser:        false,
 			newBuilder:          func() *TreeBuilder { return NewTreeBuilder(nil) },
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
-			wantSourcePhrase:    "auto-selected",
-			wantNotSourcePhrase: "chosen in settings",
+			wantSourcePhrase:    "chosen in settings",
+			wantNotSourcePhrase: "auto-selected",
 		},
 		{
 			name:                "global fallback organization with zero-value builder",
@@ -916,8 +916,8 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			orgSetByUser:        false,
 			newBuilder:          func() *TreeBuilder { return &TreeBuilder{} },
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
-			wantSourcePhrase:    "auto-selected",
-			wantNotSourcePhrase: "chosen in settings",
+			wantSourcePhrase:    "chosen in settings",
+			wantNotSourcePhrase: "auto-selected",
 		},
 	}
 	for _, tc := range cases {
