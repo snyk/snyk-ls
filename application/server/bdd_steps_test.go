@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/creachadair/jrpc2/server"
@@ -706,7 +707,7 @@ func (s *bddSteps) aWorkspaceFolderIsOpen() error {
 // in send order; scanning for a match rather than trusting the recorder's
 // last entry keeps the wait correct regardless of that delivery order.
 func (s *bddSteps) waitForFolderConfigNotification(match func(types.LspFolderConfig) bool) (types.LspFolderConfig, error) {
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(bddAwaitTimeout)
 	var lastSeen types.LspFolderConfig
 	sawFolder := false
 	for {
@@ -913,12 +914,24 @@ func (s *bddSteps) theEditorReceivesAStructuredAiFixResultForTheIssue() error {
 	return nil
 }
 
-// awaitCondition polls condition until it returns true or 5 seconds elapse.
+const (
+	bddPollInterval = 50 * time.Millisecond
+	bddAwaitTimeout = 5 * time.Second
+	// Only ends a hung scan; stays well under go test's default 10m timeout so the step can report its error.
+	bddScanTimeout = 2 * time.Minute
+)
+
+// awaitCondition polls condition until it returns true or bddAwaitTimeout elapses.
+func (s *bddSteps) awaitCondition(condition func() bool) bool {
+	return s.awaitConditionFor(bddAwaitTimeout, condition)
+}
+
+// awaitConditionFor polls condition until it returns true or timeout elapses.
 // It never calls t.Fatal/FailNow - callers turn a timeout into their own
 // descriptive error, so a failing scenario reports what was actually wrong
 // (e.g. "empty diagnostics payload") instead of a generic aborted-step message.
-func (s *bddSteps) awaitCondition(condition func() bool) bool {
-	deadline := time.Now().Add(5 * time.Second)
+func (s *bddSteps) awaitConditionFor(timeout time.Duration, condition func() bool) bool {
+	deadline := time.Now().Add(timeout)
 	for {
 		if condition() {
 			return true
@@ -926,20 +939,31 @@ func (s *bddSteps) awaitCondition(condition func() bool) bool {
 		if time.Now().After(deadline) {
 			return false
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(bddPollInterval)
 	}
+}
+
+func (s *bddSteps) workingDirectoryScansFinished() bool {
+	return s.scanStateAggregator.StateSnapshot().AllScansFinishedWorkingDirectory
 }
 
 // awaitPublishedDiagnostics waits for a publishDiagnostics notification for
 // filePath to arrive, without asserting on its content - callers decide what
 // counts as a passing payload (including an empty one, for RED evidence).
+// The scan wait is capped at bddScanTimeout; once scans finish, only
+// notification delivery remains and the bddAwaitTimeout limit starts then.
 func (s *bddSteps) awaitPublishedDiagnostics(filePath types.FilePath) ([]types.Diagnostic, bool) {
 	var diagnostics []types.Diagnostic
-	found := s.awaitCondition(func() bool {
-		var ok bool
-		diagnostics, ok = s.findPublishedDiagnostics(filePath)
-		return ok
-	})
+	var found bool
+	published := func() bool {
+		diagnostics, found = s.findPublishedDiagnostics(filePath)
+		return found
+	}
+	if s.awaitConditionFor(bddScanTimeout, func() bool {
+		return published() || s.workingDirectoryScansFinished()
+	}) && !found {
+		s.awaitCondition(published)
+	}
 	return diagnostics, found
 }
 
@@ -1982,6 +2006,149 @@ func Test_BDDSteps_RunOnScenarioGoroutine_ReturnsStepResult(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func newCodeOnlyScanStateAggregator(t *testing.T) (workflow.Engine, scanstates.Aggregator) {
+	t.Helper()
+	engine := testutil.UnitTest(t)
+	conf := engine.GetConfiguration()
+	types.SetGlobalUser(conf, types.SettingSnykCodeEnabled, true)
+	types.SetGlobalUser(conf, types.SettingSnykOssEnabled, false)
+	types.SetGlobalUser(conf, types.SettingSnykIacEnabled, false)
+	types.SetGlobalUser(conf, types.SettingSnykSecretsEnabled, false)
+	return engine, scanstates.NewScanStateAggregator(conf, engine.GetLogger(), &scanstates.NoopEmitter{}, testutil.DefaultConfigResolver(engine), engine)
+}
+
+func newCodeScanNotStartedAggregator(t *testing.T, folderPath types.FilePath) scanstates.Aggregator {
+	t.Helper()
+	engine, agg := newCodeOnlyScanStateAggregator(t)
+	// Without a folder organization, every poll resolves the global one, which makes the test several times slower.
+	types.SetAutoDeterminedOrg(engine.GetConfiguration(), folderPath, "test-org")
+	agg.Init([]types.FilePath{folderPath})
+	return agg
+}
+
+func newCodeScanInProgressAggregator(t *testing.T, folderPath types.FilePath) scanstates.Aggregator {
+	t.Helper()
+	agg := newCodeScanNotStartedAggregator(t, folderPath)
+	agg.SetScanInProgress(folderPath, product.ProductCode, false)
+	return agg
+}
+
+func Test_BDDSteps_AwaitPublishedDiagnostics(t *testing.T) {
+	// Two sequential polling loops can each overshoot their boundary by up to one poll tick.
+	const tolerance = 2 * bddPollInterval
+	publishedDiagnostics := []types.Diagnostic{{Code: "test-issue"}}
+
+	tests := []struct {
+		name                string
+		newAggregator       func(t *testing.T, folderPath types.FilePath) scanstates.Aggregator
+		wantInitialFinished bool
+		publishAfter        time.Duration
+		finishScanAfter     time.Duration
+		scanErr             error
+		wantFound           bool
+		wantDiagnostics     []types.Diagnostic
+		wantElapsed         time.Duration
+	}{
+		{
+			name:                "returns diagnostics published at 10s while scan stays in progress",
+			newAggregator:       newCodeScanInProgressAggregator,
+			wantInitialFinished: false,
+			publishAfter:        10 * time.Second,
+			wantFound:           true,
+			wantDiagnostics:     publishedDiagnostics,
+			wantElapsed:         10 * time.Second,
+		},
+		{
+			name: "returns diagnostics published within delivery limit after NotStarted scan finishes",
+			// didSave launches the scan asynchronously, so the wait can start while the folder is still NotStarted.
+			newAggregator:       newCodeScanNotStartedAggregator,
+			wantInitialFinished: false,
+			finishScanAfter:     6 * time.Second,
+			publishAfter:        8 * time.Second,
+			wantFound:           true,
+			wantDiagnostics:     publishedDiagnostics,
+			wantElapsed:         8 * time.Second,
+		},
+		{
+			name:                "times out at delivery limit after scan succeeds without diagnostics",
+			newAggregator:       newCodeScanInProgressAggregator,
+			wantInitialFinished: false,
+			finishScanAfter:     2 * time.Second,
+			wantFound:           false,
+			wantElapsed:         2*time.Second + bddAwaitTimeout,
+		},
+		{
+			name:                "times out at delivery limit after scan fails without diagnostics",
+			newAggregator:       newCodeScanInProgressAggregator,
+			wantInitialFinished: false,
+			finishScanAfter:     2 * time.Second,
+			scanErr:             errors.New("scan failed"),
+			wantFound:           false,
+			wantElapsed:         2*time.Second + bddAwaitTimeout,
+		},
+		{
+			name: "times out at delivery limit when scan is already finished without diagnostics",
+			// Without Init, the real aggregator has no entries and reads as already finished (like synchronous fake-scanner scenarios).
+			newAggregator: func(t *testing.T, _ types.FilePath) scanstates.Aggregator {
+				t.Helper()
+				_, agg := newCodeOnlyScanStateAggregator(t)
+				return agg
+			},
+			wantInitialFinished: true,
+			wantFound:           false,
+			wantElapsed:         bddAwaitTimeout,
+		},
+		{
+			name:                "times out at scan timeout without adding delivery limit when scan never finishes",
+			newAggregator:       newCodeScanInProgressAggregator,
+			wantInitialFinished: false,
+			wantFound:           false,
+			wantElapsed:         bddScanTimeout,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			folderPath := types.FilePath(t.TempDir())
+			filePath := types.FilePath(filepath.Join(string(folderPath), "app.go"))
+
+			agg := tc.newAggregator(t, folderPath)
+			s := &bddSteps{
+				jsonRPCRecorder:     &testsupport.JsonRPCRecorder{},
+				scanStateAggregator: agg,
+			}
+			require.Equal(t, tc.wantInitialFinished, s.workingDirectoryScansFinished())
+
+			synctest.Test(t, func(t *testing.T) {
+				if tc.publishAfter > 0 {
+					notification := buildDiagnosticsNotification(t, filePath, publishedDiagnostics)
+					timer := time.AfterFunc(tc.publishAfter, func() {
+						s.jsonRPCRecorder.Record(notification)
+					})
+					defer timer.Stop()
+				}
+				if tc.finishScanAfter > 0 {
+					timer := time.AfterFunc(tc.finishScanAfter, func() {
+						agg.SetScanDone(folderPath, product.ProductCode, false, tc.scanErr)
+					})
+					defer timer.Stop()
+				}
+
+				start := time.Now()
+				diagnostics, found := s.awaitPublishedDiagnostics(filePath)
+				elapsed := time.Since(start)
+
+				wantFinalFinished := tc.wantInitialFinished || tc.finishScanAfter > 0
+				assert.Equal(t, tc.wantFound, found)
+				assert.Equal(t, tc.wantDiagnostics, diagnostics)
+				assert.Equal(t, wantFinalFinished, s.workingDirectoryScansFinished())
+				assert.GreaterOrEqual(t, elapsed, tc.wantElapsed, "elapsed=%v", elapsed)
+				assert.LessOrEqual(t, elapsed, tc.wantElapsed+tolerance, "elapsed=%v", elapsed)
+			})
+		})
+	}
+}
+
 func (s *bddSteps) aWorkspaceFolderWithExclusionRules() error {
 	dir := s.scenarioT.TempDir()
 	files := map[string]string{
@@ -2033,9 +2200,7 @@ func (s *bddSteps) aSnykCodeScanRunsOnTheFolder(ctx context.Context) error {
 		return fmt.Errorf("workspace scan command failed: %w", err)
 	}
 
-	if !s.awaitCondition(func() bool {
-		return s.scanStateAggregator.StateSnapshot().AllScansFinishedWorkingDirectory
-	}) {
+	if !s.awaitConditionFor(bddScanTimeout, s.workingDirectoryScansFinished) {
 		return fmt.Errorf("timed out waiting for workspace scan of %s to finish", s.excludeFolderPath)
 	}
 
