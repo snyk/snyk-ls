@@ -898,7 +898,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			globalOrg:           "00000000-0000-0000-0000-000000000088",
 			orgSetByUser:        true,
 			globalOrgSetByUser:  false,
-			wantOrgInTooltip:    "00000000-0000-0000-0000-000000000088",
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000088",
 			wantSourcePhrase:    "auto-selected",
 			wantNotSourcePhrase: "chosen in settings",
 		},
@@ -908,7 +908,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			orgSetByUser:        false,
 			globalOrgSetByUser:  true,
 			newBuilder:          func() *TreeBuilder { return NewTreeBuilder(nil) },
-			wantOrgInTooltip:    "00000000-0000-0000-0000-000000000099",
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
 			wantSourcePhrase:    "chosen in settings",
 			wantNotSourcePhrase: "auto-selected",
 		},
@@ -917,7 +917,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			globalOrg:           "00000000-0000-0000-0000-000000000099",
 			orgSetByUser:        false,
 			newBuilder:          func() *TreeBuilder { return &TreeBuilder{} },
-			wantOrgInTooltip:    "00000000-0000-0000-0000-000000000099",
+			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
 			wantSourcePhrase:    "auto-selected",
 			wantNotSourcePhrase: "chosen in settings",
 		},
@@ -975,9 +975,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 
 			codeNode := findChildByProduct(data.Nodes, product.ProductCode)
 			require.NotNil(t, codeNode)
-			assert.Contains(t, codeNode.Tooltip, "disabled for your Snyk organization")
-			assert.Contains(t, codeNode.Tooltip, tc.wantOrgInTooltip)
-			assert.Contains(t, codeNode.Tooltip, tc.wantSourcePhrase)
+			assert.Contains(t, codeNode.Tooltip, "disabled for your Snyk organization ("+tc.wantOrgInTooltip+", "+tc.wantSourcePhrase+")")
 			assert.NotContains(t, codeNode.Tooltip, tc.wantNotSourcePhrase)
 			assert.Contains(t, codeNode.Tooltip, "org admin")
 		})
@@ -1742,6 +1740,77 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				wantNotContains: []string{"ID ", "auto-selected"},
 			},
 			{
+				name:                  "Code with an organization known only by its ID labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:                  "Code with an organization ID chosen in settings labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "6F1C2B9E-3A4D-4E5F-8A7B-9C0D1E2F3A4B",
+				organizationSetByUser: true,
+				wantExact:             "Code Security is disabled for your Snyk organization (ID 6F1C2B9E-3A4D-4E5F-8A7B-9C0D1E2F3A4B, chosen in settings). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:           "Code with whitespace-only organization keeps existing text",
+				product:        product.ProductCode,
+				issueType:      product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg: utils.ErrSnykCodeNotEnabled,
+				organization:   "   ",
+				wantExact:      existingCodeTooltip,
+			},
+			{
+				name:                  "Code with whitespace-padded canonical UUID trims and labels it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          " 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b ",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:                  "Code with 32-char hex slug does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "deadbeefdeadbeefdeadbeefdeadbeef",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization (deadbeefdeadbeefdeadbeefdeadbeef, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:                  "Code with braced 38-char UUID string does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "{6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b}",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization ({6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b}, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:                  "Code with URN 45-char UUID string does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "urn:uuid:6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization (urn:uuid:6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
+				name:                  "Code with 36-char non-UUID organization name does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "organization-name-with-36-characters",
+				organizationSetByUser: false,
+				wantExact:             "Code Security is disabled for your Snyk organization (organization-name-with-36-characters, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
+			},
+			{
 				name:                  "Secrets with auto-selected organization names it",
 				product:               product.ProductSecrets,
 				issueType:             product.FilterableIssueTypeSecrets,
@@ -1768,6 +1837,15 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 					"Snyk plugin settings",
 				},
 				wantNotContains: []string{"ID ", "auto-selected"},
+			},
+			{
+				name:                  "Secrets with an organization known only by its ID labels it as an ID",
+				product:               product.ProductSecrets,
+				issueType:             product.FilterableIssueTypeSecrets,
+				disabledErrMsg:        utils.ErrSnykSecretsNotEnabled,
+				organization:          "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b",
+				organizationSetByUser: false,
+				wantExact:             "Secrets is disabled for your Snyk organization (ID 6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b, auto-selected). If that is not the organization you expected, change it in the Snyk plugin settings. Otherwise contact your org admin if you expected it to be available.",
 			},
 		}
 		for _, tt := range tests {
