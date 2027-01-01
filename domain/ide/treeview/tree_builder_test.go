@@ -893,23 +893,24 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			wantNotSourcePhrase: "auto-selected",
 		},
 		{
-			name:                "organization chosen in settings falling back to global org",
+			name:                "empty preferred organization falls back to account default global org",
 			autoDeterminedOrg:   "folder-auto-org",
 			globalOrg:           "00000000-0000-0000-0000-000000000088",
 			orgSetByUser:        true,
-			globalOrgSetByUser:  true,
+			globalOrgSetByUser:  false,
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000088",
-			wantSourcePhrase:    "chosen in settings",
-			wantNotSourcePhrase: "auto-selected",
+			wantSourcePhrase:    "auto-selected",
+			wantNotSourcePhrase: "chosen in settings",
 		},
 		{
 			name:                "global fallback organization with nil logger",
 			globalOrg:           "00000000-0000-0000-0000-000000000099",
 			orgSetByUser:        false,
+			globalOrgSetByUser:  true,
 			newBuilder:          func() *TreeBuilder { return NewTreeBuilder(nil) },
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
-			wantSourcePhrase:    "auto-selected",
-			wantNotSourcePhrase: "chosen in settings",
+			wantSourcePhrase:    "chosen in settings",
+			wantNotSourcePhrase: "auto-selected",
 		},
 		{
 			name:                "global fallback organization with zero-value builder",
@@ -929,7 +930,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 
 			if tc.globalOrgSetByUser {
 				config.SetOrganization(conf, tc.globalOrg)
-			} else if tc.globalOrg != "" {
+			} else {
 				config.ResetOrganization(conf)
 				conf.Set(configuration.ORGANIZATION, tc.globalOrg)
 			}
