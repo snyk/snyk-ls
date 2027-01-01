@@ -630,6 +630,9 @@ func Test_setupServer_FakeDIDoesNotWriteSharedCLIPath(t *testing.T) {
 
 		assert.Equal(t, 1, deps.Installer.(*install.FakeInstaller).Installs())
 		assert.NoFileExists(t, sharedPath)
+		cliPath := types.GetGlobalString(engine.GetConfiguration(), types.SettingCliPath)
+		assert.Equal(t, "fake-cli", filepath.Base(cliPath))
+		assert.FileExists(t, cliPath)
 	})
 
 	t.Run("real DI uses shared CLI path", func(t *testing.T) {

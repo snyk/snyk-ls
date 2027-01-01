@@ -344,6 +344,9 @@ func FolderOrganizationFromConfig(conf configuration.Configuration, folderPath t
 
 // FolderOrganizationWithSourceFromConfig returns the effective organization for a folder
 // and whether that effective organization was chosen in settings by the user.
+// SettingLastSetOrganization decides this for the global organization, because
+// configuration.ORGANIZATION can also hold the account default.
+// conf and logger must not be nil.
 func FolderOrganizationWithSourceFromConfig(conf configuration.Configuration, folderPath types.FilePath, logger *zerolog.Logger) (org string, setByUser bool) {
 	snapshot := types.ReadFolderConfigSnapshot(conf, folderPath)
 
