@@ -20,10 +20,13 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +93,47 @@ func TestUnifiedTestApiSmokeTest(t *testing.T) {
 			t.Logf("Diagnostics comparison failed:\n%s", compareResult.Report)
 		}
 	})
+}
+
+func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
+	engine, _ := testutil.SmokeTestWithEngine(t, "", "SMOKE_SHARD_4")
+	setUniqueCliPath(t, engine)
+
+	var throttled atomic.Bool
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status, body := http.StatusOK, `{}`
+		switch {
+		case r.URL.Path == "/rest/self" && throttled.CompareAndSwap(false, true):
+			w.Header().Set("Retry-After", "2")
+			status, body = http.StatusTooManyRequests, `{"jsonapi":{"version":"1.0"},"errors":[{"status":"429","title":"Too many requests","detail":"x"}]}`
+		case r.URL.Path == "/rest/self":
+			body = `{"jsonapi":{"version":"1.0"},"data":{"type":"user","id":"7983f980-e006-4d58-9339-b6787c30d836","attributes":{"name":"n","default_org_context":"9cff56cd-57d1-49b8-9238-69ebfde7142f","username":"n","email":"e"}}}`
+		case strings.HasSuffix(r.URL.Path, "/feature_flags/evaluation"):
+			body = `{"jsonapi":{"version":"1.0"},"data":{"id":"a","type":"feature_flags_evaluation","attributes":{"evaluations":[],"evaluated_at":"2026-12-21T13:42:45Z"}}}`
+		}
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(api.Close)
+
+	projectDir := testutil.TempDirWithRetry(t)
+	newFileInCurrentDir(t, projectDir, "package.json", `{"name":"a","version":"1.0.0","dependencies":{"ms":"0.7.1"}}`)
+	newFileInCurrentDir(t, projectDir, "package-lock.json", `{"name":"a","version":"1.0.0","lockfileVersion":1,"requires":true,"dependencies":{"ms":{"version":"0.7.1","resolved":"https://registry.npmjs.org/ms/-/ms-0.7.1.tgz","integrity":"sha1-y"}}}`)
+
+	t.Setenv("SNYK_API", api.URL)
+	t.Setenv("SNYK_TOKEN", "00000000-0000-0000-0000-000000000001")
+	t.Setenv("SNYK_HTTP_PROTOCOL_UPGRADE", "0")
+
+	substituteDepGraphFlow(t, engine, projectDir, "package.json")
+	data, err := engine.Invoke(depGraphWorkFlowID)
+	require.NoError(t, err)
+	require.Len(t, data, 1)
+	payload, ok := data[0].GetPayload().([]byte)
+	require.True(t, ok)
+
+	require.True(t, throttled.Load(), "server never answered 429")
+	assert.Truef(t, json.Valid(payload), "depgraph payload is not valid JSON:\n%s", payload)
 }
 
 func runOSSComparisonTest(t *testing.T, unifiedScan bool, dir string) []types.Diagnostic {
