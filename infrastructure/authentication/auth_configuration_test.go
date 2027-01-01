@@ -141,7 +141,7 @@ func Test_RegisterOAuthStorageBridge_UsesDefaultUnlockedCallback(t *testing.T) {
 		error_reporting.NewTestErrorReporter(engine),
 		notification.NewNotifier(),
 		testutil.DefaultConfigResolver(engine),
-	)
+	).(*AuthenticationServiceImpl)
 
 	RegisterOAuthStorageBridge(storageWithCallbacks, service)
 
@@ -155,9 +155,8 @@ func Test_RegisterOAuthStorageBridge_UsesDefaultUnlockedCallback(t *testing.T) {
 	rotatedToken := string(rotatedTokenBytes)
 
 	require.NoError(t, storageWithCallbacks.Set(auth.CONFIG_KEY_OAUTH_TOKEN, rotatedToken))
-	require.Eventually(t, func() bool {
-		return config.GetToken(conf) == rotatedToken
-	}, 2*time.Second, time.Millisecond)
+	service.flushCredentialUpdates()
+	require.Equal(t, rotatedToken, config.GetToken(conf))
 }
 
 func Test_RegisterOAuthStorageBridge_EmitsSecretSafeLogMarkers(t *testing.T) {
