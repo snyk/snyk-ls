@@ -31,6 +31,8 @@ import (
 	"github.com/adrg/xdg"
 	"github.com/rs/zerolog"
 	"github.com/snyk/go-application-framework/pkg/configuration"
+
+	"github.com/snyk/snyk-ls/internal/concurrency"
 )
 
 type StorageCallbackFunc func(string, any)
@@ -50,6 +52,7 @@ type storage struct {
 	mutex                    sync.RWMutex
 	logger                   *zerolog.Logger
 	valuesKnownToThisProcess map[string]any
+	watchers                 concurrency.TaskGroup
 }
 
 func (s *storage) Refresh(config configuration.Configuration, key string) error {
@@ -73,8 +76,10 @@ func (s *storage) Refresh(config configuration.Configuration, key string) error 
 }
 
 func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interval time.Duration) {
-	s.rememberCurrentValues()
-	go func() {
+	if ctx == nil || ctx.Err() != nil {
+		return
+	}
+	s.watchers.Start(s.rememberCurrentValues, func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -82,10 +87,19 @@ func (s *storage) WatchFileForWritesByOtherProcesses(ctx context.Context, interv
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				s.runCallbacksForWritesByOtherProcesses()
 			}
 		}
-	}()
+	})
+}
+
+// StopAndWaitForWatchers prevents future watcher launches and waits up to timeout
+// for running watcher goroutines to exit.
+func (s *storage) StopAndWaitForWatchers(timeout time.Duration) bool {
+	return s.watchers.StopAndWait(timeout)
 }
 
 func (s *storage) rememberCurrentValues() {

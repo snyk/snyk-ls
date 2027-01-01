@@ -640,8 +640,13 @@ func Test_RegisterOAuthStorageBridge_TokenWrittenByAnotherProcessReachesTheIde(t
 
 	RegisterOAuthStorageBridge(storageWithCallbacks, service)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	storageWithCallbacks.WatchFileForWritesByOtherProcesses(ctx, 10*time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
+		waiter, ok := storageWithCallbacks.(interface{ StopAndWaitForWatchers(time.Duration) bool })
+		require.True(t, ok, "storage must implement StopAndWaitForWatchers")
+		require.True(t, waiter.StopAndWaitForWatchers(5*time.Second), "watcher goroutine did not exit")
+	})
 
 	tokenBytes, err := json.Marshal(oauth2.Token{
 		AccessToken:  "other-window-access",

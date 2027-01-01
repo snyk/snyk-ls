@@ -140,9 +140,9 @@ func Init(engine workflow.Engine, tokenService types.TokenService) Dependencies 
 	if localTreeEmitterErr != nil {
 		logger.Warn().Err(localTreeEmitterErr).Msg("failed to create tree scan state emitter, using summary emitter only")
 		localTreeEmitter = nil // Dependencies.TreeEmitter promises nil on failure
-		localScanStateChangeEmitter = localSummaryEmitter
+		localScanStateChangeEmitter = scanstates.NewAsyncEmitter(localSummaryEmitter)
 	} else {
-		localScanStateChangeEmitter = scanstates.NewCompositeEmitter(localSummaryEmitter, localTreeEmitter)
+		localScanStateChangeEmitter = scanstates.NewCompositeEmitter(localTreeEmitter, scanstates.NewAsyncEmitter(localSummaryEmitter))
 	}
 
 	localScanStateAggregator := scanstates.NewScanStateAggregator(conf, logger, localScanStateChangeEmitter, localConfigResolver, engine)

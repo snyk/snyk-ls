@@ -45,6 +45,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/snyk/snyk-ls/application/di"
+	"github.com/snyk/snyk-ls/internal/concurrency"
 	ctx2 "github.com/snyk/snyk-ls/internal/context"
 	"github.com/snyk/snyk-ls/internal/testutil"
 	"github.com/snyk/snyk-ls/internal/types"
@@ -83,7 +84,7 @@ func Test_initializedHandler_FiresSignalWhenDepResolutionPanicsBeforeGoroutineLa
 		close(waiterReturned)
 	}()
 
-	h := initializedHandler(conf, engine, nil, &backgroundInit{})
+	h := initializedHandler(conf, engine, nil, t.Context(), &concurrency.TaskGroup{})
 
 	// Invoke the handler and recover the missing-dep panic, exactly as jrpc2/withContext
 	// do in production — the server must survive it.

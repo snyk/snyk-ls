@@ -68,6 +68,7 @@ type updateFolderConfig struct {
 	command        types.CommandData
 	engine         workflow.Engine
 	configResolver types.ConfigResolverInterface
+	scanCtx        context.Context
 }
 
 func (cmd *updateFolderConfig) Command() types.CommandData {
@@ -166,6 +167,10 @@ func (cmd *updateFolderConfig) applyConfigUpdate(
 	return changed
 }
 
+type scanRunner interface {
+	RunScan(ctx context.Context, fn func()) bool
+}
+
 func (cmd *updateFolderConfig) clearCacheAndRescan(ctx context.Context, folderPath types.FilePath) {
 	ws := config.GetWorkspace(cmd.engine.GetConfiguration())
 	if ws == nil {
@@ -177,8 +182,20 @@ func (cmd *updateFolderConfig) clearCacheAndRescan(ctx context.Context, folderPa
 		return
 	}
 
+	baseCtx := cmd.scanCtx
+	if baseCtx == nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	if baseCtx.Err() != nil {
+		return
+	}
+
 	rescanMu.Lock()
 	defer rescanMu.Unlock()
+
+	if baseCtx.Err() != nil {
+		return
+	}
 
 	if prev, exists := pendingScans[folderPath]; exists {
 		prev.timer.Stop()
@@ -186,19 +203,36 @@ func (cmd *updateFolderConfig) clearCacheAndRescan(ctx context.Context, folderPa
 	}
 
 	// Derive a cancellable context that survives the LSP request lifetime
-	// but can be canceled when a newer config update supersedes this one.
-	scanCtx, cancelScan := context.WithCancel(context.WithoutCancel(ctx))
+	// but is canceled on server shutdown or when a newer config update supersedes this one.
+	scanCtx, cancelScan := context.WithCancel(baseCtx)
 
 	var timer *time.Timer
-	timer = time.AfterFunc(1*time.Second, func() {
-		ws.GetScanSnapshotClearerExister().ClearFolder(folderPath)
-		folder.ScanFolder(scanCtx)
-
+	cleanup := func() {
+		cancelScan()
 		rescanMu.Lock()
-		if p, ok := pendingScans[folderPath]; ok && p.timer == timer {
+		if cur, ok := pendingScans[folderPath]; ok && cur.timer == timer {
 			delete(pendingScans, folderPath)
 		}
 		rescanMu.Unlock()
+	}
+	run := func() {
+		defer cleanup()
+		if scanCtx.Err() != nil {
+			return
+		}
+		if clearer := ws.GetScanSnapshotClearerExister(); clearer != nil {
+			clearer.ClearFolder(folderPath)
+		}
+		folder.ScanFolder(scanCtx)
+	}
+	timer = time.AfterFunc(1*time.Second, func() {
+		if runner, ok := ws.(scanRunner); ok {
+			if !runner.RunScan(scanCtx, run) {
+				cleanup()
+			}
+			return
+		}
+		run()
 	})
 	pendingScans[folderPath] = &pendingRescan{timer: timer, cancel: cancelScan}
 }

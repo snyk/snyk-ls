@@ -47,7 +47,7 @@ func (cmd *clearCache) Command() types.CommandData {
 // Execute Deletes persisted, inMemory Cache or both.
 // Parameters: folderUri either folder Uri or empty for all folders
 // cacheType: either inMemory or persisted or empty for both.
-func (cmd *clearCache) Execute(_ context.Context) (any, error) {
+func (cmd *clearCache) Execute(ctx context.Context) (any, error) {
 	logger := cmd.engine.GetLogger().With().Str("method", "clearCache.Execute").Logger()
 	args := cmd.command.Arguments
 	var parsedFolderUri *lsp.DocumentURI
@@ -74,10 +74,10 @@ func (cmd *clearCache) Execute(_ context.Context) (any, error) {
 	conf := cmd.engine.GetConfiguration()
 	switch cacheType {
 	case "":
-		cmd.purgeInMemoryCache(&logger, conf, parsedFolderUri)
+		cmd.purgeInMemoryCache(ctx, &logger, conf, parsedFolderUri)
 		cmd.purgePersistedCache(&logger, conf, parsedFolderUri)
 	case "inMemory":
-		cmd.purgeInMemoryCache(&logger, conf, parsedFolderUri)
+		cmd.purgeInMemoryCache(ctx, &logger, conf, parsedFolderUri)
 	case "persisted":
 		cmd.purgePersistedCache(&logger, conf, parsedFolderUri)
 	}
@@ -85,7 +85,26 @@ func (cmd *clearCache) Execute(_ context.Context) (any, error) {
 	return nil, nil
 }
 
-func (cmd *clearCache) purgeInMemoryCache(logger *zerolog.Logger, conf configuration.Configuration, folderUri *lsp.DocumentURI) {
+type folderScanLauncher interface {
+	ScanFolder(ctx context.Context, folder types.Folder)
+}
+
+func launchCommandFolderScan(scanCtx context.Context, ws types.Workspace, folder types.Folder) {
+	if folder == nil || scanCtx == nil || scanCtx.Err() != nil {
+		return
+	}
+	if launcher, ok := ws.(folderScanLauncher); ok {
+		launcher.ScanFolder(scanCtx, folder)
+		return
+	}
+	go folder.ScanFolder(scanCtx)
+}
+
+func (cmd *clearCache) purgeInMemoryCache(ctx context.Context, logger *zerolog.Logger, conf configuration.Configuration, folderUri *lsp.DocumentURI) {
+	scanCtx := cmd.scanCtx
+	if scanCtx == nil {
+		scanCtx = context.WithoutCancel(ctx)
+	}
 	ws := config.GetWorkspace(conf)
 	trusted, _ := ws.GetFolderTrust()
 	for _, folder := range trusted {
@@ -95,7 +114,7 @@ func (cmd *clearCache) purgeInMemoryCache(logger *zerolog.Logger, conf configura
 		logger.Info().Msgf("deleting in-memory cache for folder %s", folder.Path())
 		folder.Clear()
 		if folder.IsAutoScanEnabled() {
-			go folder.ScanFolder(cmd.scanCtx)
+			launchCommandFolderScan(scanCtx, ws, folder)
 		}
 	}
 }

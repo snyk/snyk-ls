@@ -23,60 +23,141 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func RequireEventuallyReceive[T any](t *testing.T, ch <-chan T, waitFor, tick time.Duration, msgAndArgs ...any) T {
+// These helpers use direct select + time.NewTimer instead of require.Eventually /
+// require.Never because testify spawns unjoined per-tick goroutines that can
+// outlive waitFor and steal subsequent channel values.
+
+type testingHelperT interface {
+	require.TestingT
+	Helper()
+}
+
+// RequireEventuallyReceive waits up to waitFor for ch to yield a value, failing
+// if ch is closed first or the timeout expires. The tick parameter is unused
+// and kept for signature compatibility.
+func RequireEventuallyReceive[T any](t *testing.T, ch <-chan T, waitFor, _ time.Duration, msgAndArgs ...any) T {
+	t.Helper()
+	return requireEventuallyReceive(t, ch, waitFor, msgAndArgs...)
+}
+
+func requireEventuallyReceive[T any](t testingHelperT, ch <-chan T, waitFor time.Duration, msgAndArgs ...any) T {
 	t.Helper()
 
-	var capturedValue T
-	channelClosed := false
-	require.Eventually(t, func() bool {
-		select {
-		case potentialCapturedValue, ok := <-ch:
-			if !ok {
-				// Channel is closed, exit the loop, then we will fail the test.
-				channelClosed = true
-				return true
-			}
-			capturedValue = potentialCapturedValue
-			return true
-		default:
-			return false
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			require.Fail(t, "Channel was closed before receiving a value", msgAndArgs...)
 		}
-	}, waitFor, tick, msgAndArgs...)
-
-	if channelClosed {
-		require.Fail(t, "Channel was closed before receiving a value", msgAndArgs...)
+		return v
+	default:
 	}
 
-	return capturedValue
+	if waitFor <= 0 {
+		require.Fail(t, "Condition never satisfied", msgAndArgs...)
+		var zero T
+		return zero
+	}
+
+	timer := time.NewTimer(waitFor)
+	defer timer.Stop()
+
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			require.Fail(t, "Channel was closed before receiving a value", msgAndArgs...)
+		}
+		return v
+	case <-timer.C:
+		require.Fail(t, "Condition never satisfied", msgAndArgs...)
+		var zero T
+		return zero
+	}
 }
 
-// RequireEventuallyClosed asserts that ch is closed within waitFor, polling every tick.
-// It is the closed-channel analog of RequireEventuallyReceive: use it when the test
-// coordinate expects a close signal rather than a value send.
-func RequireEventuallyClosed[T any](t *testing.T, ch <-chan T, waitFor, tick time.Duration, msgAndArgs ...any) {
+// RequireEventuallyClosed asserts that ch is closed within waitFor, draining
+// any buffered or in-flight values until close. The tick parameter is unused
+// and kept for signature compatibility.
+func RequireEventuallyClosed[T any](t *testing.T, ch <-chan T, waitFor, _ time.Duration, msgAndArgs ...any) {
 	t.Helper()
-	require.Eventually(t, func() bool {
-		select {
-		case _, ok := <-ch:
-			return !ok
-		default:
-			return false
-		}
-	}, waitFor, tick, msgAndArgs...)
+	requireEventuallyClosed(t, ch, waitFor, msgAndArgs...)
 }
 
-// RequireNeverReceive asserts that ch does not receive a value within waitFor,
-// polling every tick. Negative analog of RequireEventuallyReceive. Use for
-// negative async assertions where a fixed time.Sleep would either flake on slow
-// CI or accept incorrect emissions that arrive after the sleep window.
-func RequireNeverReceive[T any](t *testing.T, ch <-chan T, waitFor, tick time.Duration, msgAndArgs ...any) {
+func requireEventuallyClosed[T any](t testingHelperT, ch <-chan T, waitFor time.Duration, msgAndArgs ...any) {
 	t.Helper()
-	require.Never(t, func() bool {
+
+	// Bound the pre-timer drain so a continuous producer refilling ch faster than it drains cannot loop forever.
+drain:
+	for range cap(ch) + 1 {
 		select {
 		case _, ok := <-ch:
-			return ok
+			if !ok {
+				return
+			}
 		default:
-			return false
+			break drain
 		}
-	}, waitFor, tick, msgAndArgs...)
+	}
+
+	if waitFor <= 0 {
+		require.Fail(t, "Condition never satisfied", msgAndArgs...)
+		return
+	}
+
+	timer := time.NewTimer(waitFor)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-timer.C:
+			require.Fail(t, "Condition never satisfied", msgAndArgs...)
+			return
+		default:
+		}
+
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			require.Fail(t, "Condition never satisfied", msgAndArgs...)
+			return
+		}
+	}
+}
+
+// RequireNeverReceive asserts that ch does not receive a value within waitFor.
+// Returns immediately without failing if ch is closed. The tick parameter is
+// unused and kept for signature compatibility.
+func RequireNeverReceive[T any](t *testing.T, ch <-chan T, waitFor, _ time.Duration, msgAndArgs ...any) {
+	t.Helper()
+	requireNeverReceive(t, ch, waitFor, msgAndArgs...)
+}
+
+func requireNeverReceive[T any](t testingHelperT, ch <-chan T, waitFor time.Duration, msgAndArgs ...any) {
+	t.Helper()
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			require.Fail(t, "Condition satisfied", msgAndArgs...)
+		}
+		return
+	default:
+	}
+
+	if waitFor <= 0 {
+		return
+	}
+
+	timer := time.NewTimer(waitFor)
+	defer timer.Stop()
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			require.Fail(t, "Condition satisfied", msgAndArgs...)
+		}
+	case <-timer.C:
+	}
 }

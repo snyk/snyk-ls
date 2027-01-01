@@ -27,7 +27,26 @@ func NewCompositeEmitter(emitters ...ScanStateChangeEmitter) *CompositeEmitter {
 }
 
 func (c *CompositeEmitter) Emit(state StateSnapshot) {
+	// Synchronous fan-out lets non-blocking emitters (e.g. TreeScanStateEmitter) enqueue before Emit returns, preserving snapshot order and happens-before with shutdown disposal.
 	for _, e := range c.emitters {
-		go e.Emit(state)
+		e.Emit(state)
 	}
+}
+
+// AsyncEmitter wraps a ScanStateChangeEmitter and dispatches each Emit in its own goroutine.
+type AsyncEmitter struct {
+	emitter ScanStateChangeEmitter
+}
+
+// NewAsyncEmitter creates an AsyncEmitter that runs emitter.Emit asynchronously.
+func NewAsyncEmitter(emitter ScanStateChangeEmitter) *AsyncEmitter {
+	return &AsyncEmitter{emitter: emitter}
+}
+
+func (a *AsyncEmitter) Emit(state StateSnapshot) {
+	if a.emitter == nil {
+		return
+	}
+	// Isolates blocking emitters like SummaryEmitter so slow HTML/API calls do not hold ScanStateAggregator.mu or stall callers.
+	go a.emitter.Emit(state)
 }
