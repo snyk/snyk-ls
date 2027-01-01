@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,12 @@ func TestSharedCLIPathIsPopulated(t *testing.T) {
 	assert.NoError(t, err, "CLI binary must exist at sharedCLIPath")
 }
 
+const (
+	fakeCLIExitCodeEnvVar = "FAKE_CLI_EXIT_CODE"
+	fakeCLIStdout         = "fake CLI stdout"
+	fakeCLIStderr         = "fake CLI stderr"
+)
+
 // TestMain clones nodejs-goof and downloads the Snyk CLI once for the whole package
 // test run when SMOKE_TESTS=1. All smoke tests that need goof call copyGoofDir(t) to
 // get a fast local copy. setUniqueCliPath reuses sharedCLIPath to avoid re-downloading.
@@ -109,6 +116,11 @@ func TestSharedCLIPathIsPopulated(t *testing.T) {
 // Set SNYK_LS_CLI_CACHE_DIR to persist the CLI binary across CI runs (see CP-3).
 // Set SNYK_LS_FIXTURE_CACHE_DIR to persist repo clones across CI runs (see CP-4).
 func TestMain(m *testing.M) {
+	if exitCode, err := strconv.Atoi(os.Getenv(fakeCLIExitCodeEnvVar)); err == nil {
+		fmt.Print(fakeCLIStdout)
+		fmt.Fprint(os.Stderr, fakeCLIStderr)
+		os.Exit(exitCode)
+	}
 	if os.Getenv(testsupport.SmokeTestEnvVar) == "" {
 		os.Exit(m.Run())
 	}

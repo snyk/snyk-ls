@@ -19,10 +19,12 @@ package server
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -131,12 +133,13 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 	t.Cleanup(api.Close)
 
 	home := testutil.TempDirWithRetry(t)
-	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "LOCALAPPDATA"} {
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"} {
 		t.Setenv(name, home)
 	}
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.HasPrefix(name, "SNYK_") || strings.HasPrefix(name, "INTERNAL_") {
+		upperName := strings.ToUpper(name)
+		if strings.HasPrefix(upperName, "SNYK_") || strings.HasPrefix(upperName, "INTERNAL_") {
 			t.Setenv(name, "")
 			require.NoError(t, os.Unsetenv(name))
 		}
@@ -172,6 +175,36 @@ func TestSubstituteDepGraphFlow_ThrottledAPI_ReturnsValidJSON(t *testing.T) {
 	require.NoErrorf(t, json.Unmarshal(payload, &depGraph), "depgraph payload is not valid JSON:\n%s", payload)
 	assert.Equal(t, "npm", depGraph.PkgManager.Name)
 	assert.Contains(t, depGraph.Pkgs, pkg{ID: "lodash@4.17.4"})
+}
+
+func TestSubstituteDepGraphFlow_CLIFailure_ReturnsBothStreams(t *testing.T) {
+	tests := []struct {
+		name          string
+		exitCode      string
+		wantErr       string
+		wantExitError bool
+	}{
+		{name: "exit 0 with non-JSON stdout", exitCode: "0", wantErr: "not valid JSON"},
+		{name: "non-zero exit", exitCode: "3", wantErr: "exit status 3", wantExitError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := testutil.UnitTest(t)
+			testBinary, err := os.Executable()
+			require.NoError(t, err)
+			engine.GetConfiguration().Set(configresolver.UserGlobalKey(types.SettingCliPath), testBinary)
+			t.Setenv(fakeCLIExitCodeEnvVar, tt.exitCode)
+
+			substituteDepGraphFlow(t, engine, t.TempDir(), "package.json")
+			_, err = engine.Invoke(depGraphWorkFlowID)
+
+			require.ErrorContains(t, err, tt.wantErr)
+			assert.ErrorContains(t, err, "stdout: "+fakeCLIStdout)
+			assert.ErrorContains(t, err, "stderr: "+fakeCLIStderr)
+			var exitErr *exec.ExitError
+			assert.Equal(t, tt.wantExitError, errors.As(err, &exitErr))
+		})
+	}
 }
 
 func runOSSComparisonTest(t *testing.T, unifiedScan bool, dir string) []types.Diagnostic {
