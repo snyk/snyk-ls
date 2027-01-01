@@ -1820,6 +1820,20 @@ func TestBuildTree_DisabledScanner_TooltipVariesByReason(t *testing.T) {
 				wantNotContains: []string{"ID ", "chosen in settings"},
 			},
 			{
+				name:                  "Code with 36-char non-UUID organization name does not label it as an ID",
+				product:               product.ProductCode,
+				issueType:             product.FilterableIssueTypeCodeSecurity,
+				disabledErrMsg:        utils.ErrSnykCodeNotEnabled,
+				organization:          "organization-name-with-36-characters",
+				organizationSetByUser: false,
+				wantContains: []string{
+					"disabled for your Snyk organization (organization-name-with-36-characters, auto-selected)",
+					"org admin",
+					"Snyk plugin settings",
+				},
+				wantNotContains: []string{"ID ", "chosen in settings"},
+			},
+			{
 				name:                  "Secrets with auto-selected organization names it",
 				product:               product.ProductSecrets,
 				issueType:             product.FilterableIssueTypeSecrets,
