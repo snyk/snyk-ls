@@ -1309,19 +1309,16 @@ func prepareInitParams(t *testing.T, cloneTargetDir types.FilePath, engine workf
 	return clientParams
 }
 
-func setPerTestCliPath(t *testing.T, engine workflow.Engine) {
-	t.Helper()
-	discovery := install.Discovery{}
-	engine.GetConfiguration().Set(configresolver.UserGlobalKey(types.SettingCliPath), filepath.Join(t.TempDir(), discovery.ExecutableName(false)))
-}
-
 func setUniqueCliPath(t *testing.T, engine workflow.Engine) {
 	t.Helper()
 	if sharedCLIPath != "" {
 		engine.GetConfiguration().Set(configresolver.UserGlobalKey(types.SettingCliPath), sharedCLIPath)
 		return
 	}
-	setPerTestCliPath(t, engine)
+	// Fallback for single-test runs outside TestMain: set an empty destination so the
+	// Initializer will download the CLI on demand.
+	discovery := install.Discovery{}
+	engine.GetConfiguration().Set(configresolver.UserGlobalKey(types.SettingCliPath), filepath.Join(t.TempDir(), discovery.ExecutableName(false)))
 }
 
 func checkFeatureFlagStatus(t *testing.T, engine workflow.Engine, loc *server.Local) {

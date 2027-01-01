@@ -227,8 +227,6 @@ func setupServer(
 
 	if cfg.useRealDI {
 		setUniqueCliPath(t, engine)
-	} else {
-		setPerTestCliPath(t, engine)
 	}
 
 	jsonRPCRecorder := &testsupport.JsonRPCRecorder{}
@@ -605,6 +603,7 @@ func Test_initialized_shouldInitializeAndTriggerCliDownload(t *testing.T) {
 	assert.Equal(t, 1, deps.Installer.(*install.FakeInstaller).Installs())
 }
 
+// Note: t.Parallel() omitted — parallel tests read the package-level sharedCLIPath.
 func Test_setupServer_FakeDIDoesNotWriteSharedCLIPath(t *testing.T) {
 	prevSharedCLIPath := sharedCLIPath
 	t.Cleanup(func() { sharedCLIPath = prevSharedCLIPath })
@@ -629,8 +628,7 @@ func Test_setupServer_FakeDIDoesNotWriteSharedCLIPath(t *testing.T) {
 		types.WaitForLspInitialized(engine.GetConfiguration())
 
 		assert.Equal(t, 1, deps.Installer.(*install.FakeInstaller).Installs())
-		_, statErr := os.Stat(sharedPath)
-		assert.True(t, os.IsNotExist(statErr), "fake-DI server must not create or overwrite sharedCLIPath %q", sharedPath)
+		assert.NoFileExists(t, sharedPath)
 	})
 
 	t.Run("real DI uses shared CLI path", func(t *testing.T) {

@@ -24,6 +24,7 @@ import (
 	"github.com/golang/mock/gomock"
 	"github.com/rs/zerolog"
 	"github.com/snyk/code-client-go/pkg/code/sast_contract"
+	"github.com/snyk/go-application-framework/pkg/configuration"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -869,6 +870,7 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 		autoDeterminedOrg   string
 		globalOrg           string
 		orgSetByUser        bool
+		globalOrgSetByUser  bool
 		newBuilder          func() *TreeBuilder
 		wantOrgInTooltip    string
 		wantSourcePhrase    string
@@ -891,12 +893,11 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			wantNotSourcePhrase: "auto-selected",
 		},
 		{
-			// OrgSetByUser=true with empty PreferredOrg means the user opted out of auto-org
-			// and uses the global org setting, so "chosen in settings" is intentional.
 			name:                "organization chosen in settings falling back to global org",
 			autoDeterminedOrg:   "folder-auto-org",
 			globalOrg:           "00000000-0000-0000-0000-000000000088",
 			orgSetByUser:        true,
+			globalOrgSetByUser:  true,
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000088",
 			wantSourcePhrase:    "chosen in settings",
 			wantNotSourcePhrase: "auto-selected",
@@ -907,8 +908,8 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			orgSetByUser:        false,
 			newBuilder:          func() *TreeBuilder { return NewTreeBuilder(nil) },
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
-			wantSourcePhrase:    "chosen in settings",
-			wantNotSourcePhrase: "auto-selected",
+			wantSourcePhrase:    "auto-selected",
+			wantNotSourcePhrase: "chosen in settings",
 		},
 		{
 			name:                "global fallback organization with zero-value builder",
@@ -916,8 +917,8 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			orgSetByUser:        false,
 			newBuilder:          func() *TreeBuilder { return &TreeBuilder{} },
 			wantOrgInTooltip:    "ID 00000000-0000-0000-0000-000000000099",
-			wantSourcePhrase:    "chosen in settings",
-			wantNotSourcePhrase: "auto-selected",
+			wantSourcePhrase:    "auto-selected",
+			wantNotSourcePhrase: "chosen in settings",
 		},
 	}
 	for _, tc := range cases {
@@ -926,8 +927,11 @@ func TestBuildTree_ReadsOrganizationFromFolderConfig(t *testing.T) {
 			conf := engine.GetConfiguration()
 			folderPath := types.FilePath("/project")
 
-			if tc.globalOrg != "" {
+			if tc.globalOrgSetByUser {
 				config.SetOrganization(conf, tc.globalOrg)
+			} else if tc.globalOrg != "" {
+				config.ResetOrganization(conf)
+				conf.Set(configuration.ORGANIZATION, tc.globalOrg)
 			}
 			types.SetPreferredOrgAndOrgSetByUser(conf, folderPath, tc.preferredOrg, tc.orgSetByUser)
 			if tc.autoDeterminedOrg != "" {
